@@ -1,0 +1,6 @@
+{
+  "name": "SCX Termux",
+  "description": "Dark neon Linux terminal, local server runner with localhost auto-detection, smart pip installer, file workspace, and floating console overlay.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
