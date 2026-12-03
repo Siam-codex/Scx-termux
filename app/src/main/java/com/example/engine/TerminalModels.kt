@@ -96,6 +96,7 @@ data class TerminalEngineState(
     val status: SessionStatus = SessionStatus.READY,
     val isFileOrProcessOnline: Boolean = false,
     val runningProcessLabel: String? = null,
+    val detectedMainCommand: String? = null,
     val elapsedSeconds: Long = 0L,
     val currentDirectory: String = "",
     val consoleLines: List<ConsoleLine> = emptyList(),

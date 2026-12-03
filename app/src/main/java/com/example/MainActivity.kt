@@ -7,10 +7,13 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.lifecycle.lifecycleScope
 import com.example.overlay.FloatingTerminalService
+import com.example.service.TermuxSessionService
 import com.example.ui.ScxTermuxScreen
 import com.example.ui.TerminalViewModel
 import com.example.ui.theme.ScxTermuxTheme
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -22,6 +25,17 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
+
+        // Start persistent Termux notification panel with Acquire/Release Wakelock & Exit
+        TermuxSessionService.start(this)
+
+        lifecycleScope.launch {
+            TermuxSessionService.exitRequests.collect {
+                finishAndRemoveTask()
+                finishAffinity()
+            }
+        }
+
         setContent {
             ScxTermuxTheme {
                 ScxTermuxScreen(viewModel = terminalViewModel)
@@ -31,11 +45,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Automatically close floating overlay whenever user returns to SCX Termux app
         if (FloatingTerminalService.isRunning) {
             FloatingTerminalService.stop(this)
-            terminalViewModel.syncOverlayClosedOnAppForeground()
         }
+        terminalViewModel.syncOverlayClosedOnAppForeground()
     }
 
     override fun onNewIntent(intent: Intent) {

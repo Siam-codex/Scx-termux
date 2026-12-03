@@ -1,6 +1,8 @@
 package com.example.ui.components
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
@@ -27,7 +29,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -39,6 +44,7 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -65,13 +71,23 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -100,9 +116,9 @@ import com.example.ui.theme.TextSecondary
 
 @Composable
 fun StoragePermissionDialog(
-    onAllow: () -> Unit,
-    onDeny: () -> Unit,
-    onDontAskAgain: () -> Unit
+    onGrantFullStorage: () -> Unit,
+    onPickFolder: () -> Unit,
+    onDeny: () -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDeny,
@@ -131,37 +147,45 @@ fun StoragePermissionDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    TextButton(
-                        onClick = onDontAskAgain,
-                        modifier = Modifier.testTag("storage_dont_ask_button")
-                    ) {
-                        Text(
-                            text = stringResource(R.string.storage_dont_ask),
-                            color = TextMuted,
-                            fontSize = 12.sp
-                        )
-                    }
-                    Spacer(modifier = Modifier.weight(1f))
-                    TextButton(
-                        onClick = onDeny,
-                        modifier = Modifier.testTag("storage_deny_button")
-                    ) {
-                        Text(
-                            text = stringResource(R.string.storage_deny),
-                            color = NeonCrimson,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = onAllow,
+                        onClick = onGrantFullStorage,
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = ObsidianBg),
-                        modifier = Modifier.testTag("storage_allow_button")
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("storage_allow_button")
                     ) {
                         Text(stringResource(R.string.storage_allow), fontWeight = FontWeight.Bold)
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedButton(
+                            onClick = onPickFolder,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("storage_pick_folder_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.storage_pick_folder),
+                                color = NeonEmerald,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        TextButton(
+                            onClick = onDeny,
+                            modifier = Modifier.testTag("storage_deny_button")
+                        ) {
+                            Text(
+                                text = stringResource(R.string.storage_deny),
+                                color = NeonCrimson,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
@@ -441,8 +465,10 @@ fun FileManagerDialog(
 }
 
 /**
- * Authentic GNU nano editor with Termux extra-keys & Ctrl shortcuts (^O Write Out, ^X Exit,
- * ^K Cut, ^U Paste, ^W Where Is, CTRL modifier, TAB, ESC) docked cleanly above the keyboard!
+ * Crash-free GNU nano editor featuring:
+ * - Prominent top Save + Run + Close buttons
+ * - Crash-proof TextFieldValue cursor tracking & CTRL shortcut handling (soft keyboard + hardware keyboard + direct chips)
+ * - Synchronized scrolling line-number gutter + VS Code syntax highlighting
  */
 @Composable
 fun NanoEditorDialog(
@@ -451,7 +477,9 @@ fun NanoEditorDialog(
     onSaveAndClose: (filePath: String, content: String, runAfter: Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var editorText by remember(session.filePath) { mutableStateOf(session.content) }
+    var editorValue by remember(session.filePath) {
+        mutableStateOf(TextFieldValue(text = session.content, selection = TextRange(session.content.length)))
+    }
     var lastSavedText by remember(session.filePath) { mutableStateOf(session.content) }
     var statusBanner by remember(session.filePath) { mutableStateOf<String?>(null) }
     var ctrlArmed by remember { mutableStateOf(false) }
@@ -460,13 +488,24 @@ fun NanoEditorDialog(
     var findQuery by remember { mutableStateOf("") }
     var cutBuffer by remember { mutableStateOf("") }
 
-    val isModified = editorText != lastSavedText
+    val clipboard = LocalClipboardManager.current
+    val verticalScrollState = rememberScrollState()
+    val isModified = editorValue.text != lastSavedText
+
+    fun insertAtCursor(snippet: String, cursorBackOffset: Int = 0) {
+        val text = editorValue.text
+        val start = editorValue.selection.min.coerceIn(0, text.length)
+        val end = editorValue.selection.max.coerceIn(start, text.length)
+        val newText = text.substring(0, start) + snippet + text.substring(end)
+        val newCursor = (start + snippet.length - cursorBackOffset).coerceIn(0, newText.length)
+        editorValue = TextFieldValue(newText, TextRange(newCursor))
+    }
 
     fun handleWriteOut() {
-        onWriteOut(session.filePath, editorText)
-        lastSavedText = editorText
-        val lineCount = if (editorText.isEmpty()) 0 else editorText.lines().size
-        statusBanner = "[ Wrote $lineCount line(s) to ${session.fileName} ]"
+        onWriteOut(session.filePath, editorValue.text)
+        lastSavedText = editorValue.text
+        val lineCount = if (editorValue.text.isEmpty()) 0 else editorValue.text.lines().size
+        statusBanner = "[ Saved $lineCount line(s) to ${session.fileName} ]"
         showSavePromptOnExit = false
         ctrlArmed = false
     }
@@ -482,29 +521,77 @@ fun NanoEditorDialog(
     }
 
     fun handleCutLine() {
-        val lines = editorText.lines().toMutableList()
-        if (lines.isNotEmpty()) {
-            cutBuffer = lines.removeAt(lines.lastIndex)
-            editorText = lines.joinToString("\n")
-            statusBanner = "[ Cut 1 line ]"
+        val text = editorValue.text
+        if (text.isEmpty()) {
+            ctrlArmed = false
+            return
         }
+        val cursor = editorValue.selection.start.coerceIn(0, text.length)
+        val lineStart = text.lastIndexOf('\n', (cursor - 1).coerceAtLeast(0)).let { if (it < 0) 0 else it + 1 }
+        val lineEnd = text.indexOf('\n', cursor).let { if (it < 0) text.length else it + 1 }
+        cutBuffer = text.substring(lineStart, lineEnd).trimEnd('\n')
+        val updated = text.removeRange(lineStart, lineEnd)
+        val newCursor = lineStart.coerceIn(0, updated.length)
+        editorValue = TextFieldValue(updated, TextRange(newCursor))
+        statusBanner = "[ Cut 1 line ]"
         ctrlArmed = false
     }
 
     fun handleUncutPaste() {
-        if (cutBuffer.isNotEmpty()) {
-            editorText = if (editorText.isEmpty()) cutBuffer else "$editorText\n$cutBuffer"
-            statusBanner = "[ Uncut 1 line ]"
+        val toPaste = cutBuffer.ifEmpty { clipboard.getText()?.text.orEmpty() }
+        if (toPaste.isNotEmpty()) {
+            insertAtCursor(if (editorValue.text.isEmpty() || editorValue.text.endsWith("\n")) toPaste else "\n$toPaste")
+            statusBanner = "[ Pasted ]"
         }
         ctrlArmed = false
     }
 
+    fun handleCtrlShortcut(keyChar: Char): Boolean {
+        ctrlArmed = false
+        return when (keyChar.lowercaseChar()) {
+            'o', 's' -> {
+                handleWriteOut()
+                true
+            }
+            'x' -> {
+                handleExitRequest()
+                true
+            }
+            'k' -> {
+                handleCutLine()
+                true
+            }
+            'u', 'v' -> {
+                handleUncutPaste()
+                true
+            }
+            'w', 'f' -> {
+                showFindBar = !showFindBar
+                true
+            }
+            'a' -> {
+                editorValue = editorValue.copy(selection = TextRange(0, editorValue.text.length))
+                statusBanner = "[ Selected all ]"
+                true
+            }
+            'c' -> {
+                val sel = editorValue.selection
+                val copied = if (!sel.collapsed) {
+                    editorValue.text.substring(sel.min.coerceIn(0, editorValue.text.length), sel.max.coerceIn(0, editorValue.text.length))
+                } else {
+                    editorValue.text
+                }
+                clipboard.setText(AnnotatedString(copied))
+                statusBanner = "[ Copied to clipboard ]"
+                true
+            }
+            else -> false
+        }
+    }
+
     Dialog(
         onDismissRequest = { handleExitRequest() },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
+        properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
             color = ObsidianBg,
@@ -517,46 +604,105 @@ fun NanoEditorDialog(
                 .testTag("nano_editor_dialog")
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Classic GNU nano top title bar
+                // Top GNU nano bar with prominent SAVE + RUN + CLOSE buttons
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(ConsoleHeaderBg)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
                 ) {
-                    Text(
-                        text = "GNU nano 8.1   ${session.fileName}",
-                        fontFamily = JetBrainsMonoFontFamily,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = NeonCyan,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (isModified) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Modified",
+                            text = "GNU nano · ${session.fileName}",
                             fontFamily = JetBrainsMonoFontFamily,
-                            fontSize = 11.sp,
-                            color = NeonAmber,
-                            modifier = Modifier.padding(end = 8.dp)
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = NeonCyan,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (isModified) {
+                            Text(
+                                text = "● Modified",
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontSize = 10.sp,
+                                color = NeonAmber
+                            )
+                        }
+                    }
+
+                    // Prominent Top SAVE Button
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isModified) NeonCyan else NeonCyanDim)
+                            .border(1.dp, NeonCyan, RoundedCornerShape(8.dp))
+                            .clickable { handleWriteOut() }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                            .testTag("nano_top_save_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Save,
+                            contentDescription = "Save file",
+                            tint = if (isModified) ObsidianBg else NeonCyan,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = stringResource(R.string.nano_save),
+                            color = if (isModified) ObsidianBg else NeonCyan,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
                         )
                     }
-                    TextButton(
-                        onClick = { onSaveAndClose(session.filePath, editorText, true) },
-                        modifier = Modifier.testTag("nano_run_button")
+
+                    // Top RUN Button
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(NeonEmeraldDim)
+                            .border(1.dp, NeonEmerald.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                            .clickable { onSaveAndClose(session.filePath, editorValue.text, true) }
+                            .padding(horizontal = 9.dp, vertical = 6.dp)
+                            .testTag("nano_run_button")
                     ) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = NeonEmerald, modifier = Modifier.size(16.dp))
-                        Text("Run", color = NeonEmerald, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = "Save and run",
+                            tint = NeonEmerald,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = stringResource(R.string.nano_run),
+                            color = NeonEmerald,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    // Close Button
+                    IconButton(
+                        onClick = { handleExitRequest() },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Exit nano",
+                            tint = TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
                     }
                 }
                 HorizontalDivider(color = BorderSubtle)
 
-                // Main VS Code Dark+ syntax-highlighted code editor with live line numbers gutter
-                val lineNumbersText = remember(editorText) {
-                    val count = editorText.count { it == '\n' } + 1
+                // Main VS Code Dark+ syntax-highlighted code editor with synchronized scrolling gutter
+                val lineNumbersText = remember(editorValue.text) {
+                    val count = (editorValue.text.count { it == '\n' } + 1).coerceAtLeast(1)
                     (1..count).joinToString("\n")
                 }
                 val syntaxVisual = remember(session.fileName) {
@@ -568,6 +714,7 @@ fun NanoEditorDialog(
                         .weight(1f)
                         .fillMaxWidth()
                         .background(ConsoleSurface)
+                        .verticalScroll(verticalScrollState)
                 ) {
                     Text(
                         text = lineNumbersText,
@@ -577,57 +724,47 @@ fun NanoEditorDialog(
                         color = TextMuted.copy(alpha = 0.6f),
                         modifier = Modifier
                             .background(Color(0xFF090E18))
-                            .padding(start = 8.dp, end = 8.dp, top = 16.dp, bottom = 16.dp)
+                            .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 12.dp)
                     )
-                    OutlinedTextField(
-                        value = editorText,
+                    BasicTextField(
+                        value = editorValue,
                         onValueChange = { updated ->
-                            if (ctrlArmed && updated.length == editorText.length + 1) {
-                                val typed = updated.last().lowercaseChar()
-                                when (typed) {
-                                    'o' -> {
-                                        handleWriteOut()
-                                        return@OutlinedTextField
-                                    }
-                                    'x' -> {
-                                        handleExitRequest()
-                                        return@OutlinedTextField
-                                    }
-                                    'k' -> {
-                                        handleCutLine()
-                                        return@OutlinedTextField
-                                    }
-                                    'u' -> {
-                                        handleUncutPaste()
-                                        return@OutlinedTextField
-                                    }
-                                    'w' -> {
-                                        showFindBar = !showFindBar
-                                        ctrlArmed = false
-                                        return@OutlinedTextField
-                                    }
+                            if (ctrlArmed && updated.text.length == editorValue.text.length + 1) {
+                                val insertIdx = (updated.selection.start - 1).coerceIn(0, updated.text.lastIndex)
+                                val typed = updated.text[insertIdx]
+                                if (handleCtrlShortcut(typed)) {
+                                    return@BasicTextField
                                 }
                                 ctrlArmed = false
                             }
-                            editorText = updated
+                            editorValue = updated
                         },
                         visualTransformation = syntaxVisual,
+                        cursorBrush = SolidColor(NeonCyan),
                         textStyle = TextStyle(
                             fontFamily = JetBrainsMonoFontFamily,
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
                             color = TextPrimary
                         ),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color.Transparent,
-                            unfocusedBorderColor = Color.Transparent,
-                            focusedContainerColor = ConsoleSurface,
-                            unfocusedContainerColor = ConsoleSurface,
-                            cursorColor = NeonCyan
-                        ),
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxHeight()
+                            .padding(horizontal = 10.dp, vertical = 12.dp)
+                            .onPreviewKeyEvent { keyEvent ->
+                                if (keyEvent.type == KeyEventType.KeyDown && keyEvent.isCtrlPressed) {
+                                    when (keyEvent.key) {
+                                        Key.O, Key.S -> handleCtrlShortcut('o')
+                                        Key.X -> handleCtrlShortcut('x')
+                                        Key.K -> handleCtrlShortcut('k')
+                                        Key.U -> handleCtrlShortcut('u')
+                                        Key.W, Key.F -> handleCtrlShortcut('w')
+                                        Key.A -> handleCtrlShortcut('a')
+                                        else -> false
+                                    }
+                                } else {
+                                    false
+                                }
+                            }
                             .testTag("nano_editor_input")
                     )
                 }
@@ -646,7 +783,7 @@ fun NanoEditorDialog(
                             value = findQuery,
                             onValueChange = { q ->
                                 findQuery = q
-                                val matches = if (q.isEmpty()) 0 else editorText.split(q, ignoreCase = true).size - 1
+                                val matches = if (q.isEmpty()) 0 else editorValue.text.split(q, ignoreCase = true).size - 1
                                 statusBanner = if (q.isEmpty()) null else "[ Found $matches match(es) for '$q' ]"
                             },
                             singleLine = true,
@@ -678,7 +815,7 @@ fun NanoEditorDialog(
                             modifier = Modifier.weight(1f)
                         )
                         NanoKeyPill("Y Yes", NeonEmerald, true) {
-                            onSaveAndClose(session.filePath, editorText, false)
+                            onSaveAndClose(session.filePath, editorValue.text, false)
                         }
                         NanoKeyPill("N No", NeonCrimson, false) {
                             onDismiss()
@@ -700,14 +837,14 @@ fun NanoEditorDialog(
                             text = statusBanner.orEmpty(),
                             fontFamily = JetBrainsMonoFontFamily,
                             fontSize = 11.sp,
-                            color = NeonEmerald
+                            color = if (ctrlArmed) NeonCyan else NeonEmerald
                         )
                     }
                 }
 
                 HorizontalDivider(color = BorderSubtle)
 
-                // Termux-style GNU Nano Control Bar docked right above the keyboard!
+                // Termux-style GNU Nano Control Bar docked right above the keyboard
                 Column(
                     verticalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier
@@ -716,14 +853,14 @@ fun NanoEditorDialog(
                         .padding(horizontal = 8.dp, vertical = 7.dp)
                         .testTag("nano_control_bar")
                 ) {
-                    // Row 1: Primary GNU Nano shortcuts (^O Write Out, ^X Exit, ^K Cut, ^U Paste, ^W Find)
+                    // Row 1: Primary GNU Nano shortcuts
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
                     ) {
-                        NanoShortcutButton("^O", "Write", NeonEmerald, Modifier.testTag("nano_ctrl_o")) {
+                        NanoShortcutButton("^O", "Save", NeonEmerald, Modifier.testTag("nano_ctrl_o")) {
                             handleWriteOut()
                         }
                         NanoShortcutButton("^X", "Exit", NeonCrimson, Modifier.testTag("nano_ctrl_x")) {
@@ -738,38 +875,53 @@ fun NanoEditorDialog(
                         NanoShortcutButton("^W", "Find", NeonAmber, Modifier.testTag("nano_ctrl_w")) {
                             showFindBar = !showFindBar
                         }
+                        NanoShortcutButton("^A", "All", TextSecondary, Modifier.testTag("nano_ctrl_a")) {
+                            handleCtrlShortcut('a')
+                        }
                     }
 
-                    // Row 2: Termux Extra Keys row (ESC, TAB, CTRL toggle, INDENT, NEWLINE)
+                    // Row 2: Termux Extra Keys (CTRL toggle + quick symbols)
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState())
                     ) {
-                        NanoKeyPill("CTRL", if (ctrlArmed) NeonCyan else TextSecondary, ctrlArmed) {
+                        NanoKeyPill(
+                            label = if (ctrlArmed) "CTRL ●" else "CTRL",
+                            color = if (ctrlArmed) NeonCyan else TextSecondary,
+                            highlighted = ctrlArmed
+                        ) {
                             ctrlArmed = !ctrlArmed
-                            statusBanner = if (ctrlArmed) "[ CTRL armed: press O to save, X to exit ]" else null
+                            statusBanner = if (ctrlArmed) {
+                                "[ CTRL armed: press O/S Save, X Exit, K Cut, U Paste, W Find, A All ]"
+                            } else {
+                                null
+                            }
                         }
                         NanoKeyPill("ESC", TextSecondary, false) {
                             ctrlArmed = false
                             showFindBar = false
                             showSavePromptOnExit = false
+                            statusBanner = null
                         }
                         NanoKeyPill("TAB", TextSecondary, false) {
-                            editorText += "    "
+                            insertAtCursor("    ")
                         }
                         NanoKeyPill("{ }", TextSecondary, false) {
-                            editorText += "{}"
+                            insertAtCursor("{}", cursorBackOffset = 1)
                         }
                         NanoKeyPill("( )", TextSecondary, false) {
-                            editorText += "()"
+                            insertAtCursor("()", cursorBackOffset = 1)
                         }
                         NanoKeyPill("\" \"", TextSecondary, false) {
-                            editorText += "\"\""
+                            insertAtCursor("\"\"", cursorBackOffset = 1)
+                        }
+                        NanoKeyPill(":", TextSecondary, false) {
+                            insertAtCursor(":")
                         }
                         NanoKeyPill("=", TextSecondary, false) {
-                            editorText += " = "
+                            insertAtCursor(" = ")
                         }
                     }
                 }
@@ -851,6 +1003,7 @@ fun LocalhostWebViewDialog(
     onSharePort: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     var currentUrl by remember(url) { mutableStateOf(url) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val clipboard = LocalClipboardManager.current
@@ -893,6 +1046,13 @@ fun LocalhostWebViewDialog(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    IconButton(onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentUrl)))
+                        }
+                    }) {
+                        Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Open in browser", tint = NeonCyan)
                     }
                     IconButton(onClick = { onSharePort(port) }) {
                         Icon(Icons.Rounded.Share, contentDescription = "Share port on LAN", tint = NeonEmerald)
@@ -938,8 +1098,8 @@ fun LocalhostWebViewDialog(
                 HorizontalDivider(color = BorderSubtle)
 
                 AndroidView(
-                    factory = { context ->
-                        WebView(context).apply {
+                    factory = { ctx ->
+                        WebView(ctx).apply {
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
                             settings.useWideViewPort = true
@@ -953,6 +1113,7 @@ fun LocalhostWebViewDialog(
                                 private fun isAllowedLocalUrl(target: String): Boolean {
                                     return target.startsWith("http://127.0.0.1") ||
                                         target.startsWith("http://localhost") ||
+                                        target.startsWith("http://0.0.0.0") ||
                                         (shareUrl != null && target.startsWith(shareUrl.substringBeforeLast(":")))
                                 }
 

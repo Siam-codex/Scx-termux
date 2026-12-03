@@ -1,7 +1,13 @@
 package com.example.engine
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
+import android.system.Os
+import androidx.core.content.ContextCompat
+import com.example.service.TermuxSessionService
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +54,7 @@ private class ManagedSession(
     var isAwaitingStdin: Boolean = false
     var stdinPrompt: String? = null
     var lastExecutedCommand: String? = null
+    var lastExecutedDir: File? = null
     val commandHistory = mutableListOf<String>()
 
     var activeProcess: Process? = null
@@ -61,8 +68,8 @@ private class ManagedSession(
 }
 
 /**
- * Multi-session Termux-compatible Linux terminal engine shared between MainActivity
- * and FloatingTerminalService. Keeps $HOME completely clean on first launch.
+ * Multi-session Termux-compatible Linux terminal engine shared between MainActivity,
+ * TermuxSessionService, and FloatingTerminalService.
  */
 object TerminalSessionManager {
 
@@ -79,6 +86,7 @@ object TerminalSessionManager {
     @Volatile
     private var initialized = false
 
+    private lateinit var appContextRef: Context
     private lateinit var homeDir: File
     private lateinit var metaDir: File
     private lateinit var storageMountDir: File
@@ -105,34 +113,65 @@ object TerminalSessionManager {
         Regex("""Listening\s+on\s+(?:https?://[^:\s]+:)?(\d{2,5})""", RegexOption.IGNORE_CASE)
     )
 
+    private val builtinCommandNames = listOf(
+        "ls", "cd", "pwd", "mkdir", "touch", "rm", "cp", "mv", "cat", "echo", "clear", "exit", "help",
+        "nano", "python", "python3", "pip", "pip3", "pkg", "apt", "apt-get", "flask", "node", "npm",
+        "git", "curl", "wget", "ssh", "cloudflared", "java", "proot-distro", "proot", "nethunter",
+        "termux-setup-storage", "termux-wake-lock", "termux-wake-unlock", "udp-listen", "udp-send",
+        "nc", "open", "export", "su"
+    )
+
     fun initialize(context: Context) {
         if (initialized) return
         synchronized(this) {
             if (initialized) return
-            val appCtx = context.applicationContext
-            val prefs = appCtx.getSharedPreferences("scx_termux_prefs", Context.MODE_PRIVATE)
-            storagePermissionGranted = prefs.getBoolean("storage_granted", false)
+            appContextRef = context.applicationContext
+            val prefs = appContextRef.getSharedPreferences("scx_termux_prefs", Context.MODE_PRIVATE)
+            storagePermissionGranted = prefs.getBoolean("storage_granted", false) || hasSystemStoragePermission(appContextRef)
             storageDontAskAgain = prefs.getBoolean("storage_dont_ask", false)
             savedGitToken = prefs.getString("git_pat_token", null)
 
-            // Keep internal metadata completely outside $HOME so `ls` starts 100% clean!
-            homeDir = File(appCtx.filesDir, "home").apply { mkdirs() }
-            metaDir = File(appCtx.filesDir, "scx_meta").apply { mkdirs() }
-            storageMountDir = File(appCtx.filesDir, "scx_storage_mount").apply { mkdirs() }
+            homeDir = File(appContextRef.filesDir, "home").apply { mkdirs() }
+            metaDir = File(appContextRef.filesDir, "scx_meta").apply { mkdirs() }
+            storageMountDir = File(appContextRef.filesDir, "scx_storage_mount").apply { mkdirs() }
             prootRootDir = File(metaDir, "proot_distros").apply { mkdirs() }
 
             packageManager = SmartPackageManager(metaDir)
+
+            if (hasSystemStoragePermission(appContextRef)) {
+                storagePermissionGranted = true
+                setupTermuxStorageLinks()
+            }
 
             createSessionInternal(initialWelcome = true)
             initialized = true
         }
     }
 
+    fun hasSystemStoragePermission(context: Context = appContextRef): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.READ_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun refreshStoragePermissionState(context: Context = appContextRef): Boolean {
+        val sysGranted = hasSystemStoragePermission(context)
+        if (sysGranted) {
+            markStoragePermissionResult(context, granted = true, dontAskAgain = false)
+        }
+        return storagePermissionGranted || sysGranted
+    }
+
     fun getHomeDirectory(): File = homeDir
     fun getImportedStorageDir(): File = storageMountDir
     fun getCurrentDirectory(): File = currentSession().currentDir
     fun getSavedGitToken(): String? = savedGitToken
-    fun isStorageGranted(): Boolean = storagePermissionGranted
+    fun isStorageGranted(): Boolean = storagePermissionGranted || hasSystemStoragePermission(appContextRef)
     fun isStorageDontAskAgain(): Boolean = storageDontAskAgain
 
     fun markStoragePermissionResult(context: Context, granted: Boolean, dontAskAgain: Boolean = false) {
@@ -147,15 +186,66 @@ object TerminalSessionManager {
 
         if (granted) {
             setupTermuxStorageLinks()
+            publishState()
         }
     }
 
+    /**
+     * Links ~/storage/{shared,downloads,documents,dcim,pictures,movies,music} directly to
+     * real Android external storage (/storage/emulated/0/...) via POSIX symlinks when granted,
+     * or falls back to the SAF synced mount directory.
+     */
     fun setupTermuxStorageLinks() {
         val storageDir = File(homeDir, "storage").apply { mkdirs() }
-        File(storageDir, "shared").mkdirs()
-        File(storageDir, "downloads").mkdirs()
-        File(storageDir, "documents").mkdirs()
-        File(storageDir, "dcim").mkdirs()
+        val extRoot = Environment.getExternalStorageDirectory()
+        val canReadExternal = hasSystemStoragePermission(appContextRef) && extRoot != null && extRoot.exists()
+
+        val linkTargets = if (canReadExternal && extRoot != null) {
+            mapOf(
+                "shared" to extRoot,
+                "downloads" to File(extRoot, Environment.DIRECTORY_DOWNLOADS),
+                "documents" to File(extRoot, Environment.DIRECTORY_DOCUMENTS),
+                "dcim" to File(extRoot, Environment.DIRECTORY_DCIM),
+                "pictures" to File(extRoot, Environment.DIRECTORY_PICTURES),
+                "movies" to File(extRoot, Environment.DIRECTORY_MOVIES),
+                "music" to File(extRoot, Environment.DIRECTORY_MUSIC)
+            )
+        } else {
+            mapOf(
+                "shared" to storageMountDir,
+                "downloads" to storageMountDir,
+                "documents" to File(storageMountDir, "documents").apply { mkdirs() },
+                "dcim" to File(storageMountDir, "dcim").apply { mkdirs() }
+            )
+        }
+
+        linkTargets.forEach { (linkName, targetFile) ->
+            val linkFile = File(storageDir, linkName)
+            try {
+                // Remove old empty placeholder dir or stale symlink before re-linking
+                if (linkFile.exists() || isSymlink(linkFile)) {
+                    if (isSymlink(linkFile)) {
+                        linkFile.delete()
+                    } else if (linkFile.isDirectory && linkFile.list().isNullOrEmpty()) {
+                        linkFile.delete()
+                    }
+                }
+                if (!linkFile.exists()) {
+                    Os.symlink(targetFile.absolutePath, linkFile.absolutePath)
+                }
+            } catch (_: Exception) {
+                linkFile.mkdirs()
+            }
+        }
+    }
+
+    private fun isSymlink(file: File): Boolean {
+        return try {
+            val canon = file.canonicalFile
+            canon.absolutePath != file.absolutePath
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun saveGitToken(context: Context, token: String?) {
@@ -167,7 +257,7 @@ object TerminalSessionManager {
             .apply()
     }
 
-    // --- MULTI-SESSION MANAGEMENT (Real Termux Drawer + `+` Button) ---
+    // --- MULTI-SESSION MANAGEMENT ---
 
     fun createNewSession(): Int {
         synchronized(this) {
@@ -202,6 +292,13 @@ object TerminalSessionManager {
         }
     }
 
+    fun stopAllSessions() {
+        synchronized(this) {
+            sessions.forEach { stopSessionInternal(it, silent = true) }
+            publishState()
+        }
+    }
+
     private fun createSessionInternal(initialWelcome: Boolean): ManagedSession {
         val id = sessionIdCounter.getAndIncrement()
         val session = ManagedSession(
@@ -221,8 +318,9 @@ object TerminalSessionManager {
         activeSessionId = id
         if (initialWelcome) {
             appendLineTo(session, "Welcome to SCX Termux!", LogLevel.ACCENT)
-            appendLineTo(session, "Packages:  pkg search | pkg install | pkg upgrade", LogLevel.SYSTEM)
-            appendLineTo(session, "Storage:   termux-setup-storage", LogLevel.SYSTEM)
+            appendLineTo(session, "Packages:  pkg install <name> | pip install <lib>", LogLevel.SYSTEM)
+            appendLineTo(session, "Storage:   termux-setup-storage  (then cd ~/storage/shared)", LogLevel.SYSTEM)
+            appendLineTo(session, "Servers:   python app.py | python bot.py | udp-listen 9000", LogLevel.SYSTEM)
             appendLineTo(session, "Type 'help' for all commands.", LogLevel.SYSTEM)
         }
         publishState()
@@ -275,6 +373,8 @@ object TerminalSessionManager {
             }
         }
 
+        val detectedMain = detectMainEntryCommand(active.currentDir)
+
         _state.value = TerminalEngineState(
             activeSessionId = active.id,
             activeSessionTitle = active.title,
@@ -282,6 +382,7 @@ object TerminalSessionManager {
             status = active.status,
             isFileOrProcessOnline = active.isOnline,
             runningProcessLabel = active.runningProcessLabel,
+            detectedMainCommand = detectedMain,
             elapsedSeconds = active.elapsedSeconds,
             currentDirectory = active.currentDir.absolutePath,
             consoleLines = active.consoleLines.toList(),
@@ -305,12 +406,30 @@ object TerminalSessionManager {
             splitLines.forEach { chunk ->
                 session.consoleLines.add(ConsoleLine(timestamp = stamp, text = chunk, level = level))
             }
-            if (session.consoleLines.size > 600) {
-                val excess = session.consoleLines.size - 600
+            if (session.consoleLines.size > 650) {
+                val excess = session.consoleLines.size - 650
                 repeat(excess) { session.consoleLines.removeAt(0) }
             }
         }
         detectLocalhostInText(session, text)
+        publishState()
+    }
+
+    /**
+     * Replaces the last console line in-place (keeping the same Line ID so LazyColumn animates
+     * progress bars & spinners smoothly like a real Termux PTY carriage return '\r').
+     */
+    private fun updateLastLineTo(session: ManagedSession, text: String, level: LogLevel = LogLevel.DEFAULT) {
+        val stamp = synchronized(timeFormat) { timeFormat.format(Date()) }
+        synchronized(this) {
+            if (session.consoleLines.isEmpty()) {
+                session.consoleLines.add(ConsoleLine(timestamp = stamp, text = text, level = level))
+            } else {
+                val lastIdx = session.consoleLines.lastIndex
+                val prev = session.consoleLines[lastIdx]
+                session.consoleLines[lastIdx] = prev.copy(timestamp = stamp, text = text, level = level)
+            }
+        }
         publishState()
     }
 
@@ -354,10 +473,6 @@ object TerminalSessionManager {
         _events.tryEmit(TerminalUiEvent.OpenLocalhostWebView(server.url, server.port, server.shareUrl))
     }
 
-    /**
-     * Shares a running localhost port on the LAN (0.0.0.0) like VS Code Port Forwarding,
-     * displaying the reachable network URL for other devices on the same Wi-Fi/hotspot.
-     */
     fun shareLocalhostPort(explicitPort: Int? = null) {
         val session = currentSession()
         val port = explicitPort
@@ -367,7 +482,6 @@ object TerminalSessionManager {
         val lanIp = LocalHttpServer.detectDeviceLanIp() ?: "127.0.0.1"
         val shareUrl = "http://$lanIp:$port"
 
-        // Rebind active HTTP server on 0.0.0.0 so devices on LAN can connect directly
         val rootDir = session.activeServerRootDir ?: session.currentDir
         val routes = session.activeServerRoutes
         releasePortAcrossSessions(port)
@@ -395,27 +509,116 @@ object TerminalSessionManager {
         }
     }
 
+    // --- DIRECTORY-AWARE START / STOP / RESTART SYSTEM ---
+
+    /**
+     * Auto-detects the main runnable entry file inside the user's current working directory
+     * (e.g. if user did `cd ~/storage/shared/mybot` or `cd /sdcard/Download/webapp`).
+     */
+    fun detectMainEntryCommand(dir: File): String? {
+        if (!dir.exists() || !dir.isDirectory || !dir.canRead()) return null
+        val files = dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") } ?: return null
+        if (files.isEmpty()) return null
+
+        val byLower = files.associateBy { it.name.lowercase(Locale.US) }
+
+        val pythonPriority = listOf("app.py", "main.py", "bot.py", "server.py", "run.py", "index.py", "manage.py", "start.py")
+        for (candidate in pythonPriority) {
+            byLower[candidate]?.let { return "python ${quoteIfNeeded(it.name)}" }
+        }
+
+        val nodePriority = listOf("server.js", "index.js", "app.js", "main.js", "bot.js")
+        for (candidate in nodePriority) {
+            byLower[candidate]?.let { return "node ${quoteIfNeeded(it.name)}" }
+        }
+
+        val shellPriority = listOf("start.sh", "run.sh", "main.sh")
+        for (candidate in shellPriority) {
+            byLower[candidate]?.let { return "sh ${quoteIfNeeded(it.name)}" }
+        }
+
+        byLower["server.jar"]?.let { return "java -Xmx1G -jar ${quoteIfNeeded(it.name)} nogui" }
+
+        // If no named main file, check for any .py file in the folder (skipping helper config.py unless it's the only one)
+        val pyFiles = files.filter { it.extension.equals("py", ignoreCase = true) }
+        if (pyFiles.isNotEmpty()) {
+            val preferred = pyFiles.firstOrNull {
+                it.name.lowercase(Locale.US) !in listOf("config.py", "settings.py", "__init__.py")
+            } ?: pyFiles.first()
+            return "python ${quoteIfNeeded(preferred.name)}"
+        }
+
+        val jsFiles = files.filter { it.extension.equals("js", ignoreCase = true) || it.extension.equals("mjs", ignoreCase = true) }
+        if (jsFiles.isNotEmpty()) {
+            return "node ${quoteIfNeeded(jsFiles.first().name)}"
+        }
+
+        val jarFiles = files.filter { it.extension.equals("jar", ignoreCase = true) }
+        if (jarFiles.isNotEmpty()) {
+            return "java -Xmx1G -jar ${quoteIfNeeded(jarFiles.first().name)} nogui"
+        }
+
+        if (byLower.containsKey("index.html") || byLower.containsKey("index.htm")) {
+            return "python -m http.server 8000"
+        }
+
+        val shFiles = files.filter { it.extension.equals("sh", ignoreCase = true) }
+        if (shFiles.isNotEmpty()) {
+            return "sh ${quoteIfNeeded(shFiles.first().name)}"
+        }
+
+        return null
+    }
+
+    private fun quoteIfNeeded(name: String): String =
+        if (name.contains(" ")) "\"$name\"" else name
+
     fun startSession() {
         val session = currentSession()
         if (session.isOnline) {
-            appendLineTo(session, "Session is already running (${session.runningProcessLabel ?: "active"}).", LogLevel.WARN)
+            appendLineTo(
+                session,
+                "Already running: ${session.runningProcessLabel ?: "active process"}. Press STOP or RESTART.",
+                LogLevel.WARN
+            )
             return
         }
-        val targetCmd = session.lastExecutedCommand
-        if (targetCmd != null) {
-            appendLineTo(session, "▶ Starting: $targetCmd", LogLevel.SUCCESS)
-            executeCommand(targetCmd)
+
+        // Priority 1: If user ran a specific file in THIS current folder before, reuse it if still present;
+        // otherwise auto-detect the main file in currentDir (e.g. python app.py, python bot.py, node server.js)!
+        val detectedInCwd = detectMainEntryCommand(session.currentDir)
+        val sameDirLastCmd = if (session.lastExecutedDir?.canonicalPath == session.currentDir.canonicalPath) {
+            session.lastExecutedCommand
         } else {
-            setRunningState(session, "shell")
-            appendLineTo(session, "▶ Interactive shell session ONLINE (${displayPath(session.currentDir)})", LogLevel.SUCCESS)
+            null
+        }
+        val targetCmd = sameDirLastCmd ?: detectedInCwd ?: session.lastExecutedCommand
+
+        if (targetCmd != null) {
+            appendLineTo(session, "▶ Starting in ${displayPath(session.currentDir)}: $targetCmd", LogLevel.SUCCESS)
+            executeCommand(targetCmd, bypassStorageGate = true)
+        } else {
+            appendLineTo(
+                session,
+                "⚠ No main file found in ${displayPath(session.currentDir)}. Add app.py, main.py, bot.py, server.js, or index.html (or cd into a project folder).",
+                LogLevel.WARN
+            )
         }
     }
 
     fun stopSession() {
-        stopSessionInternal(currentSession(), silent = false)
+        val session = currentSession()
+        val label = session.runningProcessLabel
+        stopSessionInternal(session, silent = false, stoppedLabel = label)
     }
 
-    private fun stopSessionInternal(session: ManagedSession, silent: Boolean) {
+    private fun stopSessionInternal(
+        session: ManagedSession,
+        silent: Boolean,
+        stoppedLabel: String? = null
+    ) {
+        val wasRunning = session.isOnline || session.activeJob?.isActive == true || session.activeHttpServer != null || session.activeProcess != null
+
         session.stdinDeferred?.cancel()
         session.stdinDeferred = null
 
@@ -447,7 +650,12 @@ object TerminalSessionManager {
         session.activeLocalhost = null
 
         if (!silent) {
-            appendLineTo(session, "^C [Stopped — Session OFFLINE]", LogLevel.WARN)
+            val suffix = stoppedLabel?.let { " ($it)" } ?: ""
+            if (wasRunning) {
+                appendLineTo(session, "^C [Stopped$suffix — OFFLINE]", LogLevel.WARN)
+            } else {
+                appendLineTo(session, "^C [No active process running]", LogLevel.SYSTEM)
+            }
         } else {
             publishState()
         }
@@ -455,41 +663,124 @@ object TerminalSessionManager {
 
     fun restartSession() {
         val session = currentSession()
-        val lastCmd = session.lastExecutedCommand
-        appendLineTo(session, "↻ Restarting ${session.title}...", LogLevel.ACCENT)
+        val detectedInCwd = detectMainEntryCommand(session.currentDir)
+        val sameDirLastCmd = if (session.lastExecutedDir?.canonicalPath == session.currentDir.canonicalPath) {
+            session.lastExecutedCommand
+        } else {
+            null
+        }
+        val targetCmd = sameDirLastCmd ?: detectedInCwd ?: session.lastExecutedCommand
+
+        appendLineTo(session, "↻ Restarting ${targetCmd ?: session.title}...", LogLevel.ACCENT)
         stopSessionInternal(session, silent = true)
         scope.launch {
-            delay(180)
-            if (lastCmd != null) {
-                executeCommand(lastCmd)
+            delay(220L)
+            if (targetCmd != null) {
+                executeCommand(targetCmd, bypassStorageGate = true)
             } else {
-                setRunningState(session, "shell")
-                appendLineTo(session, "▶ Session restarted (${displayPath(session.currentDir)})", LogLevel.SUCCESS)
+                appendLineTo(
+                    session,
+                    "⚠ Nothing to restart in ${displayPath(session.currentDir)}. Create app.py / bot.py or cd into your project folder.",
+                    LogLevel.WARN
+                )
             }
         }
     }
 
-    fun runWorkspaceFile(file: File) {
-        val quotedPath = if (file.absolutePath.contains(" ")) "\"${file.absolutePath}\"" else file.absolutePath
-        when (file.extension.lowercase(Locale.US)) {
-            "py" -> executeCommand("python $quotedPath")
-            "js", "mjs" -> executeCommand("node $quotedPath")
-            "html", "htm" -> {
-                val session = currentSession()
-                session.currentDir = file.parentFile ?: homeDir
+    // --- CTRL KEY & TAB COMPLETION FOR MAIN TERMINAL ---
+
+    fun sendCtrlKey(key: Char) {
+        val session = currentSession()
+        when (key.lowercaseChar()) {
+            'c' -> stopSession()
+            'l' -> {
+                synchronized(this) { session.consoleLines.clear() }
                 publishState()
-                executeCommand("python -m http.server 8080")
             }
-            "sh" -> executeCommand("sh $quotedPath")
-            "jar" -> executeCommand("java -Xmx1G -jar $quotedPath nogui")
+            'd' -> {
+                if (session.activeProotDistro != null) {
+                    appendLineTo(session, "^D logout (${session.activeProotDistro})", LogLevel.INFO)
+                    session.activeProotDistro = null
+                    publishState()
+                } else {
+                    appendLineTo(session, "^D", LogLevel.SYSTEM)
+                    deleteSession(session.id)
+                }
+            }
+            'z' -> {
+                val lbl = session.runningProcessLabel
+                stopSessionInternal(session, silent = true)
+                appendLineTo(session, "^Z [1]+  Stopped   ${lbl ?: "job"}", LogLevel.WARN)
+            }
+            else -> {
+                appendLineTo(session, "^${key.uppercaseChar()}", LogLevel.SYSTEM)
+            }
+        }
+    }
+
+    fun tabComplete(currentInput: String): String {
+        val session = currentSession()
+        if (currentInput.isBlank()) return "ls "
+        val endsWithSpace = currentInput.endsWith(" ")
+        val parts = currentInput.trimStart().split(" ")
+        if (parts.size == 1 && !endsWithSpace) {
+            val prefix = parts[0]
+            val cmdMatch = builtinCommandNames.firstOrNull { it.startsWith(prefix, ignoreCase = true) }
+            if (cmdMatch != null) return "$cmdMatch "
+        }
+        val token = if (endsWithSpace) "" else parts.last()
+        val dirToSearch = if (token.contains("/")) {
+            val parent = token.substringBeforeLast("/")
+            resolvePath(session, parent.ifEmpty { "/" })
+        } else {
+            session.currentDir
+        }
+        val filePrefix = token.substringAfterLast("/")
+        val match = dirToSearch.listFiles()
+            ?.filter { it.name.startsWith(filePrefix, ignoreCase = true) }
+            ?.sortedBy { it.name.lowercase(Locale.US) }
+            ?.firstOrNull() ?: return currentInput
+
+        val completedToken = if (token.contains("/")) {
+            token.substringBeforeLast("/") + "/" + match.name
+        } else {
+            match.name
+        } + if (match.isDirectory) "/" else ""
+
+        return if (endsWithSpace) {
+            currentInput + completedToken
+        } else {
+            val head = currentInput.dropLast(token.length)
+            head + completedToken
+        }
+    }
+
+    fun runWorkspaceFile(file: File) {
+        val session = currentSession()
+        file.parentFile?.takeIf { it.isDirectory }?.let {
+            session.oldDir = session.currentDir
+            session.currentDir = it
+            publishState()
+        }
+        val quotedName = quoteIfNeeded(file.name)
+        when (file.extension.lowercase(Locale.US)) {
+            "py" -> executeCommand("python $quotedName", bypassStorageGate = true)
+            "js", "mjs" -> executeCommand("node $quotedName", bypassStorageGate = true)
+            "html", "htm" -> executeCommand("python -m http.server 8080", bypassStorageGate = true)
+            "sh" -> executeCommand("sh $quotedName", bypassStorageGate = true)
+            "jar" -> executeCommand("java -Xmx1G -jar $quotedName nogui", bypassStorageGate = true)
             "txt", "md", "json", "css", "log" -> openFileInNano(file)
-            else -> executeCommand("cat $quotedPath")
+            else -> executeCommand("cat $quotedName", bypassStorageGate = true)
         }
     }
 
     fun openFileInNano(file: File) {
         val session = currentSession()
-        val content = if (file.exists() && file.canRead()) file.readText() else ""
+        val content = try {
+            if (file.exists() && file.canRead()) file.readText() else ""
+        } catch (_: Exception) {
+            ""
+        }
         _events.tryEmit(
             TerminalUiEvent.OpenNanoEditor(
                 NanoEditorSession(
@@ -553,19 +844,117 @@ object TerminalSessionManager {
         }
         publishState()
 
-        // Support chained commands with && (e.g. `cd folder && ls` or `mkdir test && cd test`)
-        if (trimmed.contains(" && ") && !trimmed.startsWith("sh ") && !trimmed.startsWith("bash ")) {
-            val chain = trimmed.split(" && ").map { it.trim() }.filter { it.isNotEmpty() }
-            scope.launch {
-                for (part in chain) {
-                    executeSingleCommand(session, part, bypassStorageGate)
-                    delay(60)
+        // Support sequential chained commands with && or ; (e.g. `pkg update && pkg install python -y`)
+        if ((trimmed.contains("&&") || trimmed.contains(";")) &&
+            !trimmed.startsWith("sh ") &&
+            !trimmed.startsWith("bash ") &&
+            !trimmed.startsWith("python -c") &&
+            !trimmed.startsWith("python3 -c")
+        ) {
+            val chain = splitCommandChain(trimmed)
+            if (chain.size > 1) {
+                session.activeJob?.cancel()
+                session.activeJob = scope.launch {
+                    for (part in chain) {
+                        if (!isActive) break
+                        executeSingleCommandInlineOrAwait(session, part, bypassStorageGate)
+                    }
                 }
+                return
             }
-            return
         }
 
         executeSingleCommand(session, trimmed, bypassStorageGate)
+    }
+
+    private fun splitCommandChain(input: String): List<String> {
+        val parts = mutableListOf<String>()
+        val cur = StringBuilder()
+        var inSingle = false
+        var inDouble = false
+        var i = 0
+        while (i < input.length) {
+            val ch = input[i]
+            when {
+                ch == '\'' && !inDouble -> {
+                    inSingle = !inSingle
+                    cur.append(ch)
+                }
+                ch == '"' && !inSingle -> {
+                    inDouble = !inDouble
+                    cur.append(ch)
+                }
+                !inSingle && !inDouble && ch == '&' && i + 1 < input.length && input[i + 1] == '&' -> {
+                    val seg = cur.toString().trim()
+                    if (seg.isNotEmpty()) parts.add(seg)
+                    cur.clear()
+                    i++
+                }
+                !inSingle && !inDouble && ch == ';' -> {
+                    val seg = cur.toString().trim()
+                    if (seg.isNotEmpty()) parts.add(seg)
+                    cur.clear()
+                }
+                else -> cur.append(ch)
+            }
+            i++
+        }
+        val tail = cur.toString().trim()
+        if (tail.isNotEmpty()) parts.add(tail)
+        return parts
+    }
+
+    private suspend fun executeSingleCommandInlineOrAwait(
+        session: ManagedSession,
+        trimmed: String,
+        bypassStorageGate: Boolean
+    ) {
+        val tokens = tokenizeCommand(trimmed)
+        if (tokens.isEmpty()) return
+        val cmd = tokens[0].lowercase(Locale.US)
+        val args = tokens.drop(1)
+
+        when (cmd) {
+            "pkg", "apt", "apt-get" -> {
+                setRunningState(session, "$cmd ${args.firstOrNull().orEmpty()}")
+                packageManager.handlePkgOrAptCommand(
+                    tool = cmd,
+                    args = args,
+                    log = { m, l -> appendLineTo(session, m, l) },
+                    updateLastLine = { m, l -> updateLastLineTo(session, m, l) }
+                )
+                markProcessFinished(session, wasError = false)
+            }
+            "pip", "pip3" -> {
+                setRunningState(session, "pip ${args.firstOrNull().orEmpty()}")
+                packageManager.handlePipCommand(
+                    args = args,
+                    cwd = session.currentDir,
+                    log = { m, l -> appendLineTo(session, m, l) },
+                    updateLastLine = { m, l -> updateLastLineTo(session, m, l) }
+                )
+                markProcessFinished(session, wasError = false)
+            }
+            "python", "python3" -> {
+                if (args.size >= 2 && args[0] == "-m" && args[1] == "pip") {
+                    setRunningState(session, "pip ${args.getOrNull(2).orEmpty()}")
+                    packageManager.handlePipCommand(
+                        args = args.drop(2),
+                        cwd = session.currentDir,
+                        log = { m, l -> appendLineTo(session, m, l) },
+                        updateLastLine = { m, l -> updateLastLineTo(session, m, l) }
+                    )
+                    markProcessFinished(session, wasError = false)
+                } else {
+                    executeSingleCommand(session, trimmed, bypassStorageGate)
+                    session.activeJob?.join()
+                }
+            }
+            else -> {
+                executeSingleCommand(session, trimmed, bypassStorageGate)
+                delay(40L)
+            }
+        }
     }
 
     private fun executeSingleCommand(
@@ -573,19 +962,16 @@ object TerminalSessionManager {
         trimmed: String,
         bypassStorageGate: Boolean
     ) {
-        if (!bypassStorageGate && referencesExternalStorage(trimmed) && !storagePermissionGranted) {
-            if (storageDontAskAgain) {
-                appendLineTo(session, "❌ Permission Denied. Cannot open file without storage permission.", LogLevel.ERROR)
-            } else {
-                _events.tryEmit(
-                    TerminalUiEvent.RequestStoragePermission(
-                        PendingStorageAction(
-                            reason = StoragePromptReason.COMMAND_STORAGE_ACCESS,
-                            pendingCommand = trimmed
-                        )
+        val hasStorageAccess = refreshStoragePermissionState(appContextRef)
+        if (!bypassStorageGate && referencesExternalStorage(trimmed) && !hasStorageAccess) {
+            _events.tryEmit(
+                TerminalUiEvent.RequestStoragePermission(
+                    PendingStorageAction(
+                        reason = StoragePromptReason.COMMAND_STORAGE_ACCESS,
+                        pendingCommand = trimmed
                     )
                 )
-            }
+            )
             return
         }
 
@@ -615,6 +1001,8 @@ object TerminalSessionManager {
             "export" -> handleExport(session, args)
             "open" -> openLastLocalhost(args.firstOrNull()?.toIntOrNull())
             "termux-setup-storage" -> handleTermuxSetupStorage(session)
+            "termux-wake-lock" -> TermuxSessionService.acquireWakeLock(appContextRef)
+            "termux-wake-unlock" -> TermuxSessionService.releaseWakeLock(appContextRef)
             "nano" -> {
                 val targetName = args.firstOrNull()
                 if (targetName.isNullOrBlank()) {
@@ -626,12 +1014,22 @@ object TerminalSessionManager {
             "git" -> handleGitEntry(session, trimmed, args)
             "pip", "pip3" -> {
                 launchManagedTask(session, "pip ${args.firstOrNull().orEmpty()}") {
-                    packageManager.handlePipCommand(args, session.currentDir) { m, l -> appendLineTo(session, m, l) }
+                    packageManager.handlePipCommand(
+                        args = args,
+                        cwd = session.currentDir,
+                        log = { m, l -> appendLineTo(session, m, l) },
+                        updateLastLine = { m, l -> updateLastLineTo(session, m, l) }
+                    )
                 }
             }
             "pkg", "apt", "apt-get" -> {
                 launchManagedTask(session, "$cmd ${args.firstOrNull().orEmpty()}") {
-                    packageManager.handlePkgOrAptCommand(cmd, args) { m, l -> appendLineTo(session, m, l) }
+                    packageManager.handlePkgOrAptCommand(
+                        tool = cmd,
+                        args = args,
+                        log = { m, l -> appendLineTo(session, m, l) },
+                        updateLastLine = { m, l -> updateLastLineTo(session, m, l) }
+                    )
                 }
             }
             "curl" -> {
@@ -644,20 +1042,57 @@ object TerminalSessionManager {
                     gitAndNetClient.handleWget(args, session.currentDir) { m, l -> appendLineTo(session, m, l) }
                 }
             }
-            "python", "python3" -> {
+            "udp-listen", "udplisten" -> {
+                val port = args.firstOrNull()?.toIntOrNull() ?: 9000
                 session.lastExecutedCommand = trimmed
-                handlePythonCommand(session, args)
+                session.lastExecutedDir = session.currentDir
+                launchManagedTask(session, "udp :$port") {
+                    scriptEngine.runUdpServer(port) { m, l -> appendLineTo(session, m, l) }
+                }
+            }
+            "udp-send", "udpsend" -> {
+                val host = args.getOrNull(0)
+                val port = args.getOrNull(1)?.toIntOrNull()
+                val msg = args.drop(2).joinToString(" ").ifEmpty { "ping" }
+                if (host.isNullOrBlank() || port == null) {
+                    appendLineTo(session, "Usage: udp-send <host> <port> <message>", LogLevel.WARN)
+                } else {
+                    launchManagedTask(session, "udp -> $host:$port") {
+                        scriptEngine.runUdpSend(host, port, msg) { m, l -> appendLineTo(session, m, l) }
+                    }
+                }
+            }
+            "udp" -> handleUdpSubcommand(session, trimmed, args)
+            "nc", "netcat" -> handleNetcatCommand(session, trimmed, args)
+            "python", "python3" -> {
+                if (args.size >= 2 && args[0] == "-m" && args[1] == "pip") {
+                    launchManagedTask(session, "pip ${args.getOrNull(2).orEmpty()}") {
+                        packageManager.handlePipCommand(
+                            args = args.drop(2),
+                            cwd = session.currentDir,
+                            log = { m, l -> appendLineTo(session, m, l) },
+                            updateLastLine = { m, l -> updateLastLineTo(session, m, l) }
+                        )
+                    }
+                } else {
+                    session.lastExecutedCommand = trimmed
+                    session.lastExecutedDir = session.currentDir
+                    handlePythonCommand(session, args)
+                }
             }
             "flask" -> {
                 session.lastExecutedCommand = trimmed
+                session.lastExecutedDir = session.currentDir
                 handleFlaskCommand(session, args)
             }
             "node" -> {
                 session.lastExecutedCommand = trimmed
+                session.lastExecutedDir = session.currentDir
                 handleNodeCommand(session, args)
             }
             "npm" -> {
                 session.lastExecutedCommand = trimmed
+                session.lastExecutedDir = session.currentDir
                 handleNpmCommand(session, args)
             }
             "ssh" -> handleSshPortShare(session, trimmed, args)
@@ -665,6 +1100,7 @@ object TerminalSessionManager {
             "proot-distro", "proot", "nethunter", "nh" -> handleProotCommands(session, cmd.lowercase(Locale.US), args)
             "java" -> {
                 session.lastExecutedCommand = trimmed
+                session.lastExecutedDir = session.currentDir
                 handleJavaCommand(session, args)
             }
             "su", "tsu" -> handleRootCheck(session)
@@ -672,11 +1108,74 @@ object TerminalSessionManager {
         }
     }
 
-    private fun handleTermuxSetupStorage(session: ManagedSession) {
-        if (storagePermissionGranted) {
-            setupTermuxStorageLinks()
-            appendLineTo(session, "✓ ~/storage configured (shared, downloads, documents, dcim).", LogLevel.SUCCESS)
+    private fun handleUdpSubcommand(session: ManagedSession, trimmed: String, args: List<String>) {
+        when (args.firstOrNull()?.lowercase(Locale.US)) {
+            "listen", "server", "-l" -> {
+                val port = args.getOrNull(1)?.toIntOrNull() ?: 9000
+                session.lastExecutedCommand = trimmed
+                session.lastExecutedDir = session.currentDir
+                launchManagedTask(session, "udp :$port") {
+                    scriptEngine.runUdpServer(port) { m, l -> appendLineTo(session, m, l) }
+                }
+            }
+            "send", "client" -> {
+                val host = args.getOrNull(1)
+                val port = args.getOrNull(2)?.toIntOrNull()
+                val msg = args.drop(3).joinToString(" ").ifEmpty { "hello" }
+                if (host.isNullOrBlank() || port == null) {
+                    appendLineTo(session, "Usage: udp send <host> <port> <message>", LogLevel.WARN)
+                } else {
+                    launchManagedTask(session, "udp -> $host:$port") {
+                        scriptEngine.runUdpSend(host, port, msg) { m, l -> appendLineTo(session, m, l) }
+                    }
+                }
+            }
+            else -> {
+                appendLineTo(session, "UDP Tools:", LogLevel.ACCENT)
+                appendLineTo(session, "  udp-listen <port>               Start a live UDP listener on 0.0.0.0:<port>", LogLevel.DEFAULT)
+                appendLineTo(session, "  udp-send <host> <port> <msg>    Send a real UDP datagram", LogLevel.DEFAULT)
+                appendLineTo(session, "  nc -ul -p <port>                Netcat UDP listener", LogLevel.DEFAULT)
+            }
+        }
+    }
+
+    private fun handleNetcatCommand(session: ManagedSession, trimmed: String, args: List<String>) {
+        val isUdp = args.any { it.startsWith("-") && it.contains("u") }
+        val isListen = args.any { it.startsWith("-") && it.contains("l") }
+        if (isUdp && isListen) {
+            val pIdx = args.indexOf("-p")
+            val port = (if (pIdx >= 0) args.getOrNull(pIdx + 1) else args.lastOrNull { !it.startsWith("-") })?.toIntOrNull() ?: 9000
+            session.lastExecutedCommand = trimmed
+            session.lastExecutedDir = session.currentDir
+            launchManagedTask(session, "nc -ul :$port") {
+                scriptEngine.runUdpServer(port) { m, l -> appendLineTo(session, m, l) }
+            }
+        } else if (isUdp) {
+            val positional = args.filterNot { it.startsWith("-") }
+            val host = positional.getOrNull(0)
+            val port = positional.getOrNull(1)?.toIntOrNull()
+            val msg = positional.drop(2).joinToString(" ").ifEmpty { "udp-ping" }
+            if (host != null && port != null) {
+                launchManagedTask(session, "nc -u $host:$port") {
+                    scriptEngine.runUdpSend(host, port, msg) { m, l -> appendLineTo(session, m, l) }
+                }
+            } else {
+                appendLineTo(session, "Usage: nc -u <host> <port> [message]  or  nc -ul -p <port>", LogLevel.WARN)
+            }
         } else {
+            runRealLinuxShellCommand(session, trimmed)
+        }
+    }
+
+    private fun handleTermuxSetupStorage(session: ManagedSession) {
+        if (hasSystemStoragePermission(appContextRef)) {
+            markStoragePermissionResult(appContextRef, granted = true, dontAskAgain = false)
+            val extPath = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+            appendLineTo(session, "✓ Storage permission granted! Linked ~/storage -> $extPath", LogLevel.SUCCESS)
+            appendLineTo(session, "  ~/storage/shared  |  ~/storage/downloads  |  ~/storage/documents  |  ~/storage/dcim", LogLevel.INFO)
+            appendLineTo(session, "Tip: run 'cd ~/storage/downloads' or 'cd ~/storage/shared' and press START to run your main file.", LogLevel.SYSTEM)
+        } else {
+            // Always show the real Android storage permission flow when user runs termux-setup-storage
             _events.tryEmit(
                 TerminalUiEvent.RequestStoragePermission(
                     PendingStorageAction(reason = StoragePromptReason.TERMUX_SETUP_STORAGE)
@@ -700,13 +1199,17 @@ object TerminalSessionManager {
             return
         }
 
-        val entries = targetDir.listFiles()
-            ?.filter { showHidden || !it.name.startsWith(".") }
-            ?.sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
-            .orEmpty()
+        val rawFiles = targetDir.listFiles()
+        if (rawFiles == null) {
+            appendLineTo(session, "ls: cannot open directory '${displayPath(targetDir)}': Permission denied (run termux-setup-storage)", LogLevel.ERROR)
+            return
+        }
+
+        val entries = rawFiles
+            .filter { showHidden || !it.name.startsWith(".") }
+            .sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
 
         if (entries.isEmpty()) {
-            // Real Termux prints nothing on empty dir `ls` (unless -l)
             if (longFormat) appendLineTo(session, "total 0", LogLevel.SYSTEM)
             return
         }
@@ -738,7 +1241,11 @@ object TerminalSessionManager {
         }
         if (target.exists() && target.isDirectory) {
             session.oldDir = session.currentDir
-            session.currentDir = target.canonicalFile
+            session.currentDir = try {
+                target.canonicalFile
+            } catch (_: Exception) {
+                target
+            }
             publishState()
             if (targetArg == "-") {
                 appendLineTo(session, session.currentDir.absolutePath, LogLevel.DEFAULT)
@@ -755,7 +1262,6 @@ object TerminalSessionManager {
                 ?: gitAndNetClient.readRemoteUrl(session.currentDir)
             val embeddedToken = gitAndNetClient.extractTokenFromRemoteUrl(urlInCmd)
 
-            // If user already embedded token in URL (e.g. https://<token>@github.com/...) or saved it, run directly!
             if (embeddedToken != null) {
                 executeGitWithToken(session.id, fullCommand, embeddedToken)
             } else {
@@ -780,7 +1286,6 @@ object TerminalSessionManager {
     }
 
     private fun handleSshPortShare(session: ManagedSession, fullCommand: String, args: List<String>) {
-        // Supports VS Code / Serveo / localhost.run style: ssh -R 80:localhost:8000 serveo.net
         val rMatch = Regex("""-R\s+\d+:(?:localhost|127\.0\.0\.1):(\d{2,5})""").find(fullCommand)
         if (rMatch != null) {
             val port = rMatch.groupValues[1].toIntOrNull() ?: 8000
@@ -805,7 +1310,7 @@ object TerminalSessionManager {
             val kaliDir = File(prootRootDir, "kali-nethunter")
             if (!kaliDir.exists()) {
                 appendLineTo(session, "Kali NetHunter rootfs is not installed yet.", LogLevel.WARN)
-                appendLineTo(session, "Run 'proot-distro install kali' to initialize a local container workspace (root users can also run 'su').", LogLevel.INFO)
+                appendLineTo(session, "Run 'proot-distro install kali' to initialize a local container workspace.", LogLevel.INFO)
                 return
             }
             session.activeProotDistro = "kali"
@@ -826,7 +1331,6 @@ object TerminalSessionManager {
             return
         }
 
-        // proot-distro subcommands
         val supportedDistros = listOf("ubuntu", "debian", "alpine", "archlinux", "kali")
         when (args.firstOrNull()?.lowercase(Locale.US)) {
             null, "list" -> {
@@ -935,16 +1439,22 @@ object TerminalSessionManager {
         }
 
         if (args[0] == "-m" && args.getOrNull(1) == "http.server") {
-            val port = args.getOrNull(2)?.toIntOrNull() ?: 8000
+            val dirIdx = args.indexOfFirst { it == "-d" || it == "--directory" }
+            val dirArg = if (dirIdx >= 0) args.getOrNull(dirIdx + 1) else null
+            val serveDir = if (dirArg != null) resolvePath(session, dirArg) else session.currentDir
+            val port = args.drop(2).firstOrNull { !it.startsWith("-") && it != dirArg }?.toIntOrNull() ?: 8000
+            val lanIp = LocalHttpServer.detectDeviceLanIp()
+            val banners = buildList {
+                add("Serving HTTP on 0.0.0.0 port $port (http://127.0.0.1:$port/) ...")
+                if (lanIp != null) add("Network URL: http://$lanIp:$port/")
+            }
             startManagedHttpServer(
                 session = session,
-                processLabel = "python -m http.server $port",
+                processLabel = "http.server :$port",
                 port = port,
-                rootDir = session.currentDir,
+                rootDir = serveDir,
                 routes = emptyMap(),
-                bannerLines = listOf(
-                    "Serving HTTP on 127.0.0.1 port $port (http://127.0.0.1:$port/) ..."
-                )
+                bannerLines = banners
             )
             return
         }
@@ -955,6 +1465,8 @@ object TerminalSessionManager {
             launchManagedTask(session, "python -c") {
                 scriptEngine.executePythonScript(
                     file = tempFile,
+                    cliArgs = emptyList(),
+                    envVars = session.envVars,
                     log = { m, l -> appendLineTo(session, m, l) },
                     readStdin = { prompt -> requestInteractiveStdin(session, prompt) }
                 )
@@ -968,33 +1480,70 @@ object TerminalSessionManager {
             return
         }
 
-        val code = scriptFile.readText()
+        val code = try {
+            scriptFile.readText()
+        } catch (e: Exception) {
+            appendLineTo(session, "python: cannot read '${scriptFile.name}': ${e.message}", LogLevel.ERROR)
+            return
+        }
+
+        val isTg = scriptEngine.isTelegramBotScript(code)
+        val isWeb = scriptEngine.isPythonServerScript(code)
+
         when {
-            scriptEngine.isTelegramBotScript(code) -> {
-                launchManagedTask(session, "tg-bot ${scriptFile.name}") {
-                    scriptEngine.runTelegramBotScript(scriptFile) { m, l -> appendLineTo(session, m, l) }
-                }
-            }
-            scriptEngine.isPythonServerScript(code) -> {
-                val port = scriptEngine.detectFlaskOrHttpPort(code, defaultPort = 5000)
+            isTg && isWeb -> {
+                // Combined keep-alive Flask + Telegram Bot script!
+                val port = scriptEngine.detectFlaskOrHttpPort(code, defaultPort = 8080)
                 val workDir = scriptFile.parentFile ?: session.currentDir
                 val routes = scriptEngine.extractPythonRoutes(code, scriptFile.name, port, workDir)
                 startManagedHttpServer(
                     session = session,
-                    processLabel = "python ${scriptFile.name}",
+                    processLabel = "tg-bot + flask :$port",
                     port = port,
                     rootDir = workDir,
                     routes = routes,
-                    bannerLines = listOf(
-                        " * Serving Flask app '${scriptFile.nameWithoutExtension}'",
-                        " * Running on http://127.0.0.1:$port"
-                    )
+                    bannerLines = listOf(" * Keep-alive server on http://127.0.0.1:$port")
+                )
+                scope.launch {
+                    scriptEngine.runTelegramBotScript(scriptFile, session.envVars) { m, l ->
+                        appendLineTo(session, m, l)
+                    }
+                }
+            }
+            isTg -> {
+                launchManagedTask(session, "tg-bot ${scriptFile.name}") {
+                    scriptEngine.runTelegramBotScript(scriptFile, session.envVars) { m, l ->
+                        appendLineTo(session, m, l)
+                    }
+                }
+            }
+            isWeb -> {
+                val port = scriptEngine.detectFlaskOrHttpPort(code, defaultPort = 5000)
+                val workDir = scriptFile.parentFile ?: session.currentDir
+                val routes = scriptEngine.extractPythonRoutes(code, scriptFile.name, port, workDir)
+                val lanIp = LocalHttpServer.detectDeviceLanIp()
+                val banners = buildList {
+                    add(" * Serving Flask app '${scriptFile.nameWithoutExtension}'")
+                    add(" * Running on http://127.0.0.1:$port")
+                    if (lanIp != null) add(" * Running on http://$lanIp:$port")
+                    add("Press CTRL+C or STOP to quit")
+                }
+                startManagedHttpServer(
+                    session = session,
+                    processLabel = "python ${scriptFile.name} :$port",
+                    port = port,
+                    rootDir = workDir,
+                    routes = routes,
+                    bannerLines = banners
                 )
             }
             else -> {
+                val scriptArgs = args.drop(1)
                 launchManagedTask(session, "python ${scriptFile.name}") {
                     scriptEngine.executePythonScript(
                         file = scriptFile,
+                        cliArgs = scriptArgs,
+                        envVars = session.envVars,
                         log = { m, l -> appendLineTo(session, m, l) },
                         readStdin = { prompt -> requestInteractiveStdin(session, prompt) }
                     )
@@ -1006,24 +1555,29 @@ object TerminalSessionManager {
     private fun handleFlaskCommand(session: ManagedSession, args: List<String>) {
         val portFlagIdx = args.indexOfFirst { it == "-p" || it == "--port" }
         val explicitPort = if (portFlagIdx >= 0) args.getOrNull(portFlagIdx + 1)?.toIntOrNull() else null
-        val appFile = File(session.currentDir, session.envVars["FLASK_APP"] ?: "app.py")
-        if (!appFile.exists()) {
+        val appFile = File(session.currentDir, session.envVars["FLASK_APP"] ?: "app.py").takeIf { it.isFile }
+            ?: File(session.currentDir, "main.py").takeIf { it.isFile }
+            ?: File(session.currentDir, "server.py").takeIf { it.isFile }
+        if (appFile == null) {
             appendLineTo(session, "Error: Could not locate a Flask application (app.py). Create one with 'nano app.py'.", LogLevel.ERROR)
             return
         }
         val code = appFile.readText()
         val port = explicitPort ?: scriptEngine.detectFlaskOrHttpPort(code, defaultPort = 5000)
         val routes = scriptEngine.extractPythonRoutes(code, appFile.name, port, session.currentDir)
+        val lanIp = LocalHttpServer.detectDeviceLanIp()
+        val banners = buildList {
+            add(" * Serving Flask app '${appFile.nameWithoutExtension}'")
+            add(" * Running on http://127.0.0.1:$port")
+            if (lanIp != null) add(" * Running on http://$lanIp:$port")
+        }
         startManagedHttpServer(
             session = session,
             processLabel = "flask run :$port",
             port = port,
             rootDir = session.currentDir,
             routes = routes,
-            bannerLines = listOf(
-                " * Serving Flask app '${appFile.nameWithoutExtension}'",
-                " * Running on http://127.0.0.1:$port"
-            )
+            bannerLines = banners
         )
     }
 
@@ -1043,7 +1597,7 @@ object TerminalSessionManager {
             val routes = scriptEngine.extractNodeRoutes(code, scriptFile.name, port)
             startManagedHttpServer(
                 session = session,
-                processLabel = "node ${scriptFile.name}",
+                processLabel = "node ${scriptFile.name} :$port",
                 port = port,
                 rootDir = scriptFile.parentFile ?: session.currentDir,
                 routes = routes,
@@ -1076,9 +1630,10 @@ object TerminalSessionManager {
                 appendLineTo(session, "Wrote to ${pkgFile.absolutePath}", LogLevel.SUCCESS)
             }
             "start", "run" -> {
-                val serverJs = File(session.currentDir, "server.js")
-                if (serverJs.exists()) {
-                    handleNodeCommand(session, listOf("server.js"))
+                val serverJs = File(session.currentDir, "server.js").takeIf { it.isFile }
+                    ?: File(session.currentDir, "index.js").takeIf { it.isFile }
+                if (serverJs != null) {
+                    handleNodeCommand(session, listOf(serverJs.name))
                 } else {
                     appendLineTo(session, "npm ERR! Missing script or server.js", LogLevel.ERROR)
                 }
@@ -1086,7 +1641,9 @@ object TerminalSessionManager {
             "install", "i" -> {
                 val pkgs = args.drop(1).filterNot { it.startsWith("-") }
                 launchManagedTask(session, "npm install") {
-                    appendLineTo(session, "added ${pkgs.size.coerceAtLeast(1)} package(s) in 0.3s", LogLevel.SUCCESS)
+                    appendLineTo(session, "⠋ reify: resolving ${pkgs.joinToString(", ").ifEmpty { "dependencies" }}...", LogLevel.INFO)
+                    delay(220L)
+                    updateLastLineTo(session, "added ${pkgs.size.coerceAtLeast(1)} package(s) in 0.4s", LogLevel.SUCCESS)
                 }
             }
             else -> appendLineTo(session, "npm: init, install, start, run, -v", LogLevel.INFO)
@@ -1110,18 +1667,29 @@ object TerminalSessionManager {
         setRunningState(session, processLabel)
         session.activeJob = scope.launch {
             try {
-                val server = scriptEngine.launchServer(
-                    scope = scope,
-                    port = port,
-                    rootDir = rootDir,
-                    bindAllInterfaces = false,
-                    routes = routes,
-                    onRequestLog = { accessLine -> appendLineTo(session, accessLine, LogLevel.INFO) }
-                )
+                val server = try {
+                    scriptEngine.launchServer(
+                        scope = scope,
+                        port = port,
+                        rootDir = rootDir,
+                        bindAllInterfaces = true,
+                        routes = routes,
+                        onRequestLog = { accessLine -> appendLineTo(session, accessLine, LogLevel.INFO) }
+                    )
+                } catch (_: Exception) {
+                    scriptEngine.launchServer(
+                        scope = scope,
+                        port = port,
+                        rootDir = rootDir,
+                        bindAllInterfaces = false,
+                        routes = routes,
+                        onRequestLog = { accessLine -> appendLineTo(session, accessLine, LogLevel.INFO) }
+                    )
+                }
                 session.activeHttpServer = server
                 bannerLines.forEach { appendLineTo(session, it, LogLevel.SUCCESS) }
             } catch (e: Exception) {
-                appendLineTo(session, "Server failed to bind 127.0.0.1:$port: ${e.message}", LogLevel.ERROR)
+                appendLineTo(session, "Server failed to bind port $port: ${e.message}", LogLevel.ERROR)
                 markProcessFinished(session, wasError = true)
             }
         }
@@ -1222,46 +1790,91 @@ object TerminalSessionManager {
         val lower = cmd.lowercase(Locale.US)
         return lower.contains("/sdcard") ||
             lower.contains("/storage/emulated") ||
-            lower.contains("~/storage")
+            lower.contains("~/storage") ||
+            Regex("""\bcd\s+storage\b""").containsMatchIn(lower)
     }
 
     private fun resolvePath(session: ManagedSession, rawPath: String): File {
-        val cleaned = rawPath.trim('"', '\'')
+        val cleaned = rawPath.trim('"', '\'').trimEnd('/')
+        val extRoot = Environment.getExternalStorageDirectory()
+        val hasExt = hasSystemStoragePermission(appContextRef) && extRoot != null && extRoot.exists()
+
+        // Normalize ~/storage/... or storage/... (when inside $HOME)
+        val normalized = if (session.currentDir.canonicalPath == homeDir.canonicalPath &&
+            (cleaned == "storage" || cleaned.startsWith("storage/"))
+        ) {
+            "~/$cleaned"
+        } else {
+            cleaned
+        }
+
         return when {
-            cleaned == "~" -> homeDir
-            cleaned.startsWith("~/storage/downloads/") -> {
-                val sub = cleaned.removePrefix("~/storage/downloads/")
-                val mounted = File(storageMountDir, sub)
-                if (mounted.exists()) mounted else File(File(homeDir, "storage/downloads"), sub)
+            normalized.isEmpty() -> File("/")
+            normalized == "~" -> homeDir
+            normalized == "~/storage" -> File(homeDir, "storage").apply {
+                if (storagePermissionGranted) setupTermuxStorageLinks()
             }
-            cleaned == "~/storage/downloads" -> storageMountDir
-            cleaned.startsWith("~/") -> File(homeDir, cleaned.removePrefix("~/"))
-            cleaned.startsWith("/sdcard/Download/") -> {
-                val mounted = File(storageMountDir, cleaned.removePrefix("/sdcard/Download/"))
-                if (mounted.exists()) mounted else File(cleaned)
+            normalized == "~/storage/shared" -> if (hasExt && extRoot != null) extRoot else storageMountDir
+            normalized.startsWith("~/storage/shared/") -> {
+                val sub = normalized.removePrefix("~/storage/shared/")
+                if (hasExt && extRoot != null) File(extRoot, sub) else File(storageMountDir, sub)
             }
-            cleaned == "/sdcard/Download" || cleaned == "/sdcard" -> {
-                val realDir = File(cleaned)
-                if (realDir.exists() && realDir.canRead()) realDir else storageMountDir
+            normalized == "~/storage/downloads" -> {
+                val extDl = if (hasExt && extRoot != null) File(extRoot, Environment.DIRECTORY_DOWNLOADS) else null
+                if (extDl != null && extDl.exists()) extDl else storageMountDir
             }
-            cleaned.startsWith("/") -> File(cleaned)
-            else -> File(session.currentDir, cleaned)
+            normalized.startsWith("~/storage/downloads/") -> {
+                val sub = normalized.removePrefix("~/storage/downloads/")
+                val extDl = if (hasExt && extRoot != null) File(extRoot, Environment.DIRECTORY_DOWNLOADS) else null
+                if (extDl != null && extDl.exists()) File(extDl, sub) else File(storageMountDir, sub)
+            }
+            normalized == "~/storage/documents" -> {
+                if (hasExt && extRoot != null) File(extRoot, Environment.DIRECTORY_DOCUMENTS) else File(storageMountDir, "documents")
+            }
+            normalized.startsWith("~/storage/documents/") -> {
+                val sub = normalized.removePrefix("~/storage/documents/")
+                if (hasExt && extRoot != null) File(File(extRoot, Environment.DIRECTORY_DOCUMENTS), sub) else File(storageMountDir, "documents/$sub")
+            }
+            normalized == "~/storage/dcim" -> {
+                if (hasExt && extRoot != null) File(extRoot, Environment.DIRECTORY_DCIM) else File(storageMountDir, "dcim")
+            }
+            normalized.startsWith("~/") -> File(homeDir, normalized.removePrefix("~/"))
+            normalized == "/sdcard" || normalized == "/storage/emulated/0" -> {
+                if (hasExt && extRoot != null) extRoot else storageMountDir
+            }
+            normalized.startsWith("/sdcard/") -> {
+                val sub = normalized.removePrefix("/sdcard/")
+                if (hasExt && extRoot != null) File(extRoot, sub) else File(storageMountDir, sub)
+            }
+            normalized.startsWith("/storage/emulated/0/") -> {
+                val sub = normalized.removePrefix("/storage/emulated/0/")
+                if (hasExt && extRoot != null) File(extRoot, sub) else File(storageMountDir, sub)
+            }
+            normalized.startsWith("/") -> File(normalized)
+            else -> File(session.currentDir, normalized)
         }
     }
 
     private fun displayPath(dir: File): String {
         val path = dir.absolutePath
         val homePath = homeDir.absolutePath
-        return if (path.startsWith(homePath)) "~" + path.removePrefix(homePath) else path
+        val extPath = Environment.getExternalStorageDirectory()?.absolutePath
+        return when {
+            path.startsWith(homePath) -> "~" + path.removePrefix(homePath)
+            extPath != null && path.startsWith(extPath) -> "/sdcard" + path.removePrefix(extPath)
+            else -> path
+        }
     }
 
     private fun printHelp(session: ManagedSession) {
         appendLineTo(session, "SCX Termux — Standard Termux Commands:", LogLevel.ACCENT)
         appendLineTo(session, "  Files:    ls, cd, pwd, mkdir, touch, rm, cp, mv, cat, nano <file>", LogLevel.DEFAULT)
-        appendLineTo(session, "  Storage:  termux-setup-storage", LogLevel.INFO)
+        appendLineTo(session, "  Storage:  termux-setup-storage | cd ~/storage/shared | cd ~/storage/downloads", LogLevel.INFO)
+        appendLineTo(session, "  WakeLock: termux-wake-lock | termux-wake-unlock", LogLevel.INFO)
         appendLineTo(session, "  Packages: pkg update | pkg install <name> | apt | pip install <pkg>", LogLevel.INFO)
         appendLineTo(session, "  Git:      git init | add . | commit -m \"msg\" | remote add origin <url> | push | clone | pull", LogLevel.SUCCESS)
         appendLineTo(session, "  Servers:  python -m http.server 8000 | python app.py | flask run | node server.js", LogLevel.SUCCESS)
+        appendLineTo(session, "  UDP:      udp-listen <port> | udp-send <host> <port> <msg> | nc -ul -p <port>", LogLevel.ACCENT)
         appendLineTo(session, "  Share:    ssh -R 80:localhost:8000 serveo.net | cloudflared tunnel --url http://localhost:8000 | open", LogLevel.ACCENT)
         appendLineTo(session, "  Hosting:  python bot.py (TG bot) | java -Xmx1G -jar server.jar nogui (Minecraft)", LogLevel.INFO)
         appendLineTo(session, "  Linux:    proot-distro list | proot-distro install kali | nethunter | su", LogLevel.SYSTEM)

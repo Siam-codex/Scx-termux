@@ -3,6 +3,8 @@ package com.example.ui
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
@@ -18,7 +20,9 @@ import com.example.engine.TerminalSessionManager
 import com.example.engine.TerminalUiEvent
 import com.example.engine.WorkspaceFileItem
 import com.example.overlay.FloatingTerminalService
+import com.example.service.TermuxSessionService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,9 +40,14 @@ data class WebViewSessionTarget(
 )
 
 data class TerminalUiState(
+    val isBooting: Boolean = true,
+    val bootProgress: Float = 0f,
+    val bootStatusLine: String = "Initializing SCX Linux environment...",
     val engine: TerminalEngineState = TerminalEngineState(),
     val commandInput: String = "",
     val historyCursor: Int = -1,
+    val mainCtrlArmed: Boolean = false,
+    val isWakeLockHeld: Boolean = false,
     val showStoragePermissionDialog: Boolean = false,
     val pendingStorageAction: PendingStorageAction? = null,
     val showFileManagerDialog: Boolean = false,
@@ -50,7 +59,9 @@ data class TerminalUiState(
     val showOverlayPermissionDialog: Boolean = false,
     val isFloatingOverlayActive: Boolean = false,
     val shouldLaunchSystemFilePicker: Boolean = false,
-    val shouldLaunchSystemFolderPicker: Boolean = false
+    val shouldLaunchSystemFolderPicker: Boolean = false,
+    val shouldRequestRuntimeStoragePermission: Boolean = false,
+    val shouldOpenAllFilesAccessSettings: Boolean = false
 )
 
 class TerminalViewModel(application: Application) : AndroidViewModel(application) {
@@ -65,8 +76,25 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 savedGitToken = TerminalSessionManager.getSavedGitToken().orEmpty(),
-                isFloatingOverlayActive = FloatingTerminalService.isRunning
+                isFloatingOverlayActive = FloatingTerminalService.isRunning,
+                isWakeLockHeld = TermuxSessionService.isWakeLockHeld.value
             )
+        }
+
+        // Animated startup loading screen sequence
+        viewModelScope.launch {
+            val steps = listOf(
+                0.22f to "Mounting \$HOME & /usr/bin workspace...",
+                0.50f to "Loading pkg & smart pip registries...",
+                0.78f to "Starting Python 3.11 / Flask / TG / UDP runtime...",
+                1.00f to "SCX Termux session ready."
+            )
+            for ((prog, msg) in steps) {
+                _uiState.update { it.copy(bootProgress = prog, bootStatusLine = msg) }
+                delay(240L)
+            }
+            delay(180L)
+            _uiState.update { it.copy(isBooting = false) }
         }
 
         viewModelScope.launch {
@@ -77,6 +105,12 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                         isFloatingOverlayActive = FloatingTerminalService.isRunning
                     )
                 }
+            }
+        }
+
+        viewModelScope.launch {
+            TermuxSessionService.isWakeLockHeld.collect { held ->
+                _uiState.update { it.copy(isWakeLockHeld = held) }
             }
         }
 
@@ -113,18 +147,61 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun syncOverlayClosedOnAppForeground() {
-        _uiState.update { it.copy(isFloatingOverlayActive = FloatingTerminalService.isRunning) }
+        TerminalSessionManager.refreshStoragePermissionState(appContext)
+        _uiState.update {
+            it.copy(
+                isFloatingOverlayActive = FloatingTerminalService.isRunning,
+                isWakeLockHeld = TermuxSessionService.isWakeLockHeld.value
+            )
+        }
     }
 
     fun onCommandInputChange(value: String) {
+        val current = _uiState.value
+        if (current.mainCtrlArmed && value.length == current.commandInput.length + 1) {
+            val typed = value.last()
+            _uiState.update { it.copy(mainCtrlArmed = false) }
+            when (typed.lowercaseChar()) {
+                'c', 'l', 'd', 'z' -> {
+                    TerminalSessionManager.sendCtrlKey(typed)
+                    return
+                }
+                'u' -> {
+                    _uiState.update { it.copy(commandInput = "") }
+                    return
+                }
+            }
+        }
         _uiState.update { it.copy(commandInput = value) }
+    }
+
+    fun toggleMainCtrl() {
+        _uiState.update { it.copy(mainCtrlArmed = !it.mainCtrlArmed) }
+    }
+
+    fun onSendCtrlKey(key: Char) {
+        _uiState.update { it.copy(mainCtrlArmed = false) }
+        TerminalSessionManager.sendCtrlKey(key)
+    }
+
+    fun onEscKeyPressed() {
+        _uiState.update { it.copy(mainCtrlArmed = false, historyCursor = -1) }
+    }
+
+    fun onTabComplete() {
+        val completed = TerminalSessionManager.tabComplete(_uiState.value.commandInput)
+        _uiState.update { it.copy(commandInput = completed, mainCtrlArmed = false) }
+    }
+
+    fun onInsertExtraKey(text: String) {
+        _uiState.update { it.copy(commandInput = it.commandInput + text, mainCtrlArmed = false) }
     }
 
     fun submitCommand(overrideCommand: String? = null) {
         val text = (overrideCommand ?: _uiState.value.commandInput).trim()
         if (text.isEmpty()) return
         if (overrideCommand == null) {
-            _uiState.update { it.copy(commandInput = "", historyCursor = -1) }
+            _uiState.update { it.copy(commandInput = "", historyCursor = -1, mainCtrlArmed = false) }
         }
         TerminalSessionManager.executeCommand(text)
     }
@@ -145,20 +222,36 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    // --- Sessions ---
-    fun onCreateNewSession() {
-        TerminalSessionManager.createNewSession()
+    fun recallNextCommand() {
+        val history = _uiState.value.engine.commandHistory
+        val cursor = _uiState.value.historyCursor
+        if (history.isEmpty() || cursor < 0) return
+        if (cursor >= history.lastIndex) {
+            _uiState.update { it.copy(historyCursor = -1, commandInput = "") }
+        } else {
+            val next = cursor + 1
+            _uiState.update { it.copy(historyCursor = next, commandInput = history[next]) }
+        }
     }
 
-    fun onSelectSession(sessionId: Int) {
-        TerminalSessionManager.switchSession(sessionId)
+    // --- Sessions & Notification Service ---
+    fun onCreateNewSession() = TerminalSessionManager.createNewSession()
+    fun onSelectSession(sessionId: Int) = TerminalSessionManager.switchSession(sessionId)
+    fun onDeleteSession(sessionId: Int) = TerminalSessionManager.deleteSession(sessionId)
+
+    fun onToggleWakeLock() {
+        if (TermuxSessionService.isWakeLockHeld.value) {
+            TermuxSessionService.releaseWakeLock(appContext)
+        } else {
+            TermuxSessionService.acquireWakeLock(appContext)
+        }
     }
 
-    fun onDeleteSession(sessionId: Int) {
-        TerminalSessionManager.deleteSession(sessionId)
+    fun onExitAppRequested() {
+        TermuxSessionService.exitApp(appContext)
     }
 
-    // --- Controls ---
+    // --- Start / Stop / Restart Controls ---
     fun onStartClicked() = TerminalSessionManager.startSession()
     fun onStopClicked() = TerminalSessionManager.stopSession()
     fun onRestartClicked() = TerminalSessionManager.restartSession()
@@ -174,9 +267,9 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    // --- Storage Permission & File Manager Flow ---
+    // --- Real Storage Permission & File Manager Flow ---
     fun onOpenFileManagerTapped() {
-        if (TerminalSessionManager.isStorageGranted()) {
+        if (TerminalSessionManager.refreshStoragePermissionState(appContext)) {
             refreshWorkspaceFiles()
             _uiState.update { it.copy(showFileManagerDialog = true) }
         } else {
@@ -189,16 +282,25 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun onStorageAllowClicked() {
-        val pending = _uiState.value.pendingStorageAction
+    fun onGrantFullStorageClicked() {
         _uiState.update { it.copy(showStoragePermissionDialog = false) }
-        when (pending?.reason) {
-            StoragePromptReason.OPEN_FILE_BUTTON -> {
-                _uiState.update { it.copy(shouldLaunchSystemFilePicker = true) }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            if (Environment.isExternalStorageManager()) {
+                onSystemStoragePermissionResult(granted = true)
+            } else {
+                _uiState.update { it.copy(shouldOpenAllFilesAccessSettings = true) }
             }
-            else -> {
-                _uiState.update { it.copy(shouldLaunchSystemFolderPicker = true) }
-            }
+        } else {
+            _uiState.update { it.copy(shouldRequestRuntimeStoragePermission = true) }
+        }
+    }
+
+    fun onPickFolderFallbackClicked() {
+        _uiState.update {
+            it.copy(
+                showStoragePermissionDialog = false,
+                shouldLaunchSystemFolderPicker = true
+            )
         }
     }
 
@@ -210,21 +312,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             )
         }
         TerminalSessionManager.appendLine(
-            "❌ Permission Denied. Cannot open file without storage permission.",
-            LogLevel.ERROR
-        )
-    }
-
-    fun onStorageDontAskAgainClicked() {
-        TerminalSessionManager.markStoragePermissionResult(appContext, granted = false, dontAskAgain = true)
-        _uiState.update {
-            it.copy(
-                showStoragePermissionDialog = false,
-                pendingStorageAction = null
-            )
-        }
-        TerminalSessionManager.appendLine(
-            "❌ Permission Denied. Cannot open file without storage permission.",
+            "❌ Storage permission denied. Run 'termux-setup-storage' anytime to grant access.",
             LogLevel.ERROR
         )
     }
@@ -237,14 +325,55 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(shouldLaunchSystemFolderPicker = false) }
     }
 
+    fun consumeRuntimeStoragePermissionTrigger() {
+        _uiState.update { it.copy(shouldRequestRuntimeStoragePermission = false) }
+    }
+
+    fun consumeAllFilesAccessSettingsTrigger() {
+        _uiState.update { it.copy(shouldOpenAllFilesAccessSettings = false) }
+    }
+
+    fun onSystemStoragePermissionResult(granted: Boolean) {
+        val pending = _uiState.value.pendingStorageAction
+        val effectiveGranted = granted || TerminalSessionManager.hasSystemStoragePermission(appContext)
+        _uiState.update { it.copy(pendingStorageAction = null) }
+
+        if (!effectiveGranted) {
+            TerminalSessionManager.appendLine(
+                "⚠️ Full storage permission not granted yet. You can grant it in Settings or run 'termux-setup-storage' and choose Pick Folder.",
+                LogLevel.WARN
+            )
+            return
+        }
+
+        TerminalSessionManager.markStoragePermissionResult(appContext, granted = true, dontAskAgain = false)
+        val extRoot = Environment.getExternalStorageDirectory()?.absolutePath ?: "/storage/emulated/0"
+        TerminalSessionManager.appendLine(
+            "✓ Full Storage Permission granted! ~/storage linked -> $extRoot",
+            LogLevel.SUCCESS
+        )
+        TerminalSessionManager.appendLine(
+            "  Folders ready: ~/storage/shared, ~/storage/downloads, ~/storage/documents, ~/storage/dcim",
+            LogLevel.INFO
+        )
+        refreshWorkspaceFiles()
+
+        when (pending?.reason) {
+            StoragePromptReason.COMMAND_STORAGE_ACCESS -> {
+                pending.pendingCommand?.let { cmd ->
+                    TerminalSessionManager.executeCommand(cmd, bypassStorageGate = true)
+                }
+            }
+            StoragePromptReason.TERMUX_SETUP_STORAGE -> Unit
+            StoragePromptReason.FILE_MANAGER_BUTTON -> {
+                _uiState.update { it.copy(showFileManagerDialog = true) }
+            }
+            else -> Unit
+        }
+    }
+
     fun onSystemFilePicked(uri: Uri?) {
         if (uri == null) {
-            if (!TerminalSessionManager.isStorageGranted()) {
-                TerminalSessionManager.appendLine(
-                    "❌ Permission Denied. Cannot open file without storage permission.",
-                    LogLevel.ERROR
-                )
-            }
             _uiState.update { it.copy(pendingStorageAction = null) }
             return
         }
@@ -271,8 +400,8 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         if (treeUri == null) {
             if (!TerminalSessionManager.isStorageGranted()) {
                 TerminalSessionManager.appendLine(
-                    "❌ Permission Denied. Cannot open file without storage permission.",
-                    LogLevel.ERROR
+                    "❌ Folder selection cancelled.",
+                    LogLevel.WARN
                 )
             }
             _uiState.update { it.copy(pendingStorageAction = null) }
@@ -291,7 +420,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val syncedCount = syncTreeFolderToMount(treeUri)
             TerminalSessionManager.appendLine(
-                "✓ Storage permission granted! ~/storage linked ($syncedCount file(s) synced).",
+                "✓ Folder mounted! ~/storage/shared & ~/storage/downloads synced ($syncedCount file(s)).",
                 LogLevel.SUCCESS
             )
             refreshWorkspaceFiles()
@@ -303,9 +432,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
                         TerminalSessionManager.executeCommand(cmd, bypassStorageGate = true)
                     }
                 }
-                StoragePromptReason.TERMUX_SETUP_STORAGE -> {
-                    // Already logged success & created ~/storage
-                }
+                StoragePromptReason.TERMUX_SETUP_STORAGE -> Unit
                 else -> {
                     _uiState.update { it.copy(showFileManagerDialog = true) }
                 }
@@ -315,17 +442,21 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshWorkspaceFiles() {
         viewModelScope.launch(Dispatchers.IO) {
-            val dirs = listOf(
+            val dirs = mutableListOf(
                 TerminalSessionManager.getCurrentDirectory(),
                 TerminalSessionManager.getHomeDirectory(),
                 TerminalSessionManager.getImportedStorageDir()
-            ).distinctBy { it.absolutePath }
+            )
+            if (TerminalSessionManager.hasSystemStoragePermission(appContext)) {
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)?.let { dirs.add(it) }
+            }
 
             val collected = LinkedHashMap<String, WorkspaceFileItem>()
-            for (dir in dirs) {
+            for (dir in dirs.distinctBy { it.absolutePath }) {
                 dir.listFiles()
                     ?.filter { !it.name.startsWith(".") }
                     ?.sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase(Locale.US) })
+                    ?.take(60)
                     ?.forEach { file ->
                         collected.putIfAbsent(
                             file.absolutePath,
@@ -351,7 +482,7 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(showFileManagerDialog = false) }
         val file = File(item.absolutePath)
         if (file.isDirectory) {
-            TerminalSessionManager.executeCommand("cd \"${file.absolutePath}\"")
+            TerminalSessionManager.executeCommand("cd \"${file.absolutePath}\"", bypassStorageGate = true)
         } else {
             TerminalSessionManager.runWorkspaceFile(file)
         }
@@ -474,13 +605,13 @@ class TerminalViewModel(application: Application) : AndroidViewModel(application
             )
             val mountDir = TerminalSessionManager.getImportedStorageDir().apply { mkdirs() }
             resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-                while (cursor.moveToNext() && count < 60) {
+                while (cursor.moveToNext() && count < 80) {
                     val docId = cursor.getString(0) ?: continue
                     val name = cursor.getString(1) ?: continue
                     val mime = cursor.getString(2) ?: ""
                     if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
                     val ext = name.substringAfterLast('.', "").lowercase(Locale.US)
-                    if (ext in listOf("py", "html", "htm", "js", "css", "json", "txt", "sh", "md", "jar", "properties")) {
+                    if (ext in listOf("py", "html", "htm", "js", "css", "json", "txt", "sh", "md", "jar", "properties", "env", "cfg")) {
                         val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
                         val dest = File(mountDir, name.replace(Regex("[^a-zA-Z0-9._-]"), "_"))
                         resolver.openInputStream(docUri)?.use { input ->

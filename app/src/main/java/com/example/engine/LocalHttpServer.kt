@@ -11,6 +11,7 @@ import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
@@ -27,13 +28,14 @@ data class HttpResponsePayload(
 )
 
 /**
- * Real multi-threaded HTTP/1.1 local server supporting both 127.0.0.1 and 0.0.0.0 (LAN share),
- * serving static HTML/CSS/JS workspaces and dynamic Python Flask / Node Express routes.
+ * Real multi-threaded HTTP/1.1 local server supporting 127.0.0.1 & 0.0.0.0 (LAN share),
+ * static HTML/CSS/JS workspaces, Flask/FastAPI/Express routes, GET/POST requests,
+ * and SO_REUSEADDR set BEFORE bind() so restarts never hit BindException.
  */
 class LocalHttpServer(
     val port: Int,
     private val rootDir: File,
-    private val bindAllInterfaces: Boolean = false,
+    private val bindAllInterfaces: Boolean = true,
     private val customRoutes: Map<String, HttpResponsePayload> = emptyMap(),
     private val onRequestLog: (String) -> Unit
 ) {
@@ -50,8 +52,10 @@ class LocalHttpServer(
         } else {
             InetAddress.getByName("127.0.0.1")
         }
-        val socket = ServerSocket(port, 50, bindAddress)
-        socket.reuseAddress = true
+        val socket = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(bindAddress, port), 50)
+        }
         serverSocket = socket
 
         acceptJob = scope.launch(Dispatchers.IO) {
@@ -78,40 +82,74 @@ class LocalHttpServer(
 
     private fun handleClient(client: Socket) {
         client.use { socket ->
-            socket.soTimeout = 5000
-            val remoteIp = socket.inetAddress?.hostAddress ?: "127.0.0.1"
-            val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
-            val requestLine = reader.readLine() ?: return
-            val parts = requestLine.split(" ")
-            if (parts.size < 2) return
-            val method = parts[0]
-            val rawPath = parts[1].substringBefore("?")
-            val decodedPath = try {
-                URLDecoder.decode(rawPath, "UTF-8")
+            try {
+                socket.soTimeout = 5000
+                val remoteIp = socket.inetAddress?.hostAddress ?: "127.0.0.1"
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                val requestLine = reader.readLine() ?: return
+                val parts = requestLine.split(" ")
+                if (parts.size < 2) return
+                val method = parts[0]
+                val rawTarget = parts[1]
+                val rawPath = rawTarget.substringBefore("?")
+                val decodedPath = try {
+                    URLDecoder.decode(rawPath, "UTF-8")
+                } catch (_: Exception) {
+                    rawPath
+                }
+
+                var contentLength = 0
+                var headerLine = reader.readLine()
+                while (!headerLine.isNullOrEmpty()) {
+                    if (headerLine.startsWith("Content-Length:", ignoreCase = true)) {
+                        contentLength = headerLine.substringAfter(":").trim().toIntOrNull() ?: 0
+                    }
+                    headerLine = reader.readLine()
+                }
+
+                if (contentLength > 0 && contentLength <= 256 * 1024) {
+                    val buf = CharArray(contentLength)
+                    var totalRead = 0
+                    while (totalRead < contentLength) {
+                        val n = reader.read(buf, totalRead, contentLength - totalRead)
+                        if (n <= 0) break
+                        totalRead += n
+                    }
+                }
+
+                val payload = resolveResponse(decodedPath)
+                writeResponse(socket.getOutputStream(), payload)
+
+                val stamp = synchronized(logDateFormat) { logDateFormat.format(Date()) }
+                onRequestLog("$remoteIp - - [$stamp] \"$method $rawTarget HTTP/1.1\" ${payload.statusCode} -")
             } catch (_: Exception) {
-                rawPath
             }
-
-            var headerLine = reader.readLine()
-            while (!headerLine.isNullOrEmpty()) {
-                headerLine = reader.readLine()
-            }
-
-            val payload = resolveResponse(decodedPath)
-            writeResponse(socket.getOutputStream(), payload)
-
-            val stamp = synchronized(logDateFormat) { logDateFormat.format(Date()) }
-            onRequestLog("$remoteIp - - [$stamp] \"$method $decodedPath HTTP/1.1\" ${payload.statusCode} -")
         }
     }
 
     private fun resolveResponse(path: String): HttpResponsePayload {
+        val normalizedPath = if (path.length > 1 && path.endsWith("/")) path.dropLast(1) else path
         customRoutes[path]?.let { return it }
+        customRoutes[normalizedPath]?.let { return it }
         if (path == "/" && customRoutes.containsKey("/index")) {
             customRoutes["/index"]?.let { return it }
         }
 
         val cleanRelative = path.trimStart('/').replace("..", "")
+
+        // Check static/ subfolder (Flask convention)
+        if (cleanRelative.startsWith("static/")) {
+            val staticFile = File(rootDir, cleanRelative)
+            if (staticFile.isFile && staticFile.canRead()) {
+                return HttpResponsePayload(
+                    statusCode = 200,
+                    statusText = "OK",
+                    contentType = guessMimeType(staticFile.name),
+                    bodyBytes = staticFile.readBytes()
+                )
+            }
+        }
+
         val target = if (cleanRelative.isEmpty()) {
             val indexHtml = File(rootDir, "index.html")
             if (indexHtml.exists()) indexHtml else rootDir
@@ -170,6 +208,7 @@ class LocalHttpServer(
             append("Content-Length: ${payload.bodyBytes.size}\r\n")
             append("Server: SCX-Termux-HTTP/1.1\r\n")
             append("Access-Control-Allow-Origin: *\r\n")
+            append("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n")
             append("Cache-Control: no-cache\r\n")
             append("Connection: close\r\n\r\n")
         }

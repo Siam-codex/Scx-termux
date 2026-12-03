@@ -13,19 +13,19 @@ import java.util.Locale
 
 /**
  * VS Code Dark+ / One Dark Pro inspired syntax highlighter for Python, JavaScript/Node,
- * HTML, CSS, JSON, and Shell scripts inside the SCX Termux nano editor & console.
+ * HTML, CSS, JSON, and Shell scripts inside the SCX Termux nano editor.
  */
 object VsCodeColors {
-    val Keyword = Color(0xFFC586C0)     // VS Code control/import violet-pink
-    val Declaration = Color(0xFF569CD6) // VS Code def/class/const/tag blue
-    val StringLit = Color(0xFFCE9178)   // VS Code warm peach string
-    val Comment = Color(0xFF6A9955)     // VS Code olive green comment
-    val NumberLit = Color(0xFFB5CEA8)   // VS Code soft mint number
-    val Function = Color(0xFFDCDCAA)    // VS Code warm yellow function & decorator
-    val TypeBuiltin = Color(0xFF4EC9B0) // VS Code teal builtin / class / module
-    val Attribute = Color(0xFF9CDCFE)   // VS Code sky blue attribute / json key / variable
-    val Operator = Color(0xFFD4D4D4)    // VS Code neutral punctuation
-    val Default = Color(0xFFE2E8F0)     // Crisp readable code foreground
+    val Keyword = Color(0xFFC586C0)
+    val Declaration = Color(0xFF569CD6)
+    val StringLit = Color(0xFFCE9178)
+    val Comment = Color(0xFF6A9955)
+    val NumberLit = Color(0xFFB5CEA8)
+    val Function = Color(0xFFDCDCAA)
+    val TypeBuiltin = Color(0xFF4EC9B0)
+    val Attribute = Color(0xFF9CDCFE)
+    val Operator = Color(0xFFD4D4D4)
+    val Default = Color(0xFFE2E8F0)
 }
 
 class VsCodeSyntaxTransformation(
@@ -35,8 +35,14 @@ class VsCodeSyntaxTransformation(
     private val extension = fileName.substringAfterLast('.', "").lowercase(Locale.US)
 
     override fun filter(text: AnnotatedString): TransformedText {
-        val highlighted = highlightCode(text.text, extension)
-        return TransformedText(highlighted, OffsetMapping.Identity)
+        val highlighted = try {
+            highlightCode(text.text, extension)
+        } catch (_: Throwable) {
+            AnnotatedString(text.text)
+        }
+        // Guarantee identical length for OffsetMapping.Identity so TextField never crashes
+        val safeAnnotated = if (highlighted.length == text.length) highlighted else AnnotatedString(text.text)
+        return TransformedText(safeAnnotated, OffsetMapping.Identity)
     }
 
     companion object {
@@ -53,7 +59,7 @@ class VsCodeSyntaxTransformation(
             "dict", "set", "tuple", "open", "type", "isinstance", "enumerate", "zip",
             "map", "filter", "sum", "min", "max", "abs", "round", "sorted", "Flask",
             "jsonify", "render_template", "requests", "os", "sys", "json", "time", "math",
-            "random", "datetime", "psutil", "telebot"
+            "random", "datetime", "psutil", "telebot", "socket"
         )
 
         private val jsControlKeywords = setOf(
@@ -93,6 +99,8 @@ class VsCodeSyntaxTransformation(
 
         fun highlightCode(code: String, extension: String): AnnotatedString {
             if (code.isEmpty()) return AnnotatedString("")
+            // Cap highlighting overhead on massive files (> 60KB) for smooth typing
+            if (code.length > 60_000) return AnnotatedString(code)
 
             return buildAnnotatedString {
                 append(code)
@@ -130,6 +138,12 @@ class VsCodeSyntaxTransformation(
             }
         }
 
+        private fun AnnotatedString.Builder.safeAddStyle(style: SpanStyle, start: Int, end: Int, maxLen: Int) {
+            val s = start.coerceIn(0, maxLen)
+            val e = end.coerceIn(s, maxLen)
+            if (e > s) addStyle(style, s, e)
+        }
+
         private fun AnnotatedString.Builder.highlightScript(
             code: String,
             controlKeywords: Set<String>,
@@ -138,114 +152,107 @@ class VsCodeSyntaxTransformation(
             lineCommentPrefix: String,
             allowBlockComment: Boolean
         ) {
-            // 1. Numbers
+            val len = code.length
             numberRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.NumberLit), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.NumberLit), m.range.first, m.range.last + 1, len)
             }
-
-            // 2. Function calls
             funcCallRegex.findAll(code).forEach { m ->
                 val name = m.groupValues[1]
                 if (name !in controlKeywords && name !in declKeywords) {
-                    addStyle(SpanStyle(color = VsCodeColors.Function), m.range.first, m.range.last + 1)
+                    safeAddStyle(SpanStyle(color = VsCodeColors.Function), m.range.first, m.range.last + 1, len)
                 }
             }
-
-            // 3. Keywords & builtins
             wordRegex.findAll(code).forEach { m ->
                 val word = m.value
                 when {
-                    word in controlKeywords -> addStyle(
+                    word in controlKeywords -> safeAddStyle(
                         SpanStyle(color = VsCodeColors.Keyword, fontWeight = FontWeight.Medium),
-                        m.range.first,
-                        m.range.last + 1
+                        m.range.first, m.range.last + 1, len
                     )
-                    word in declKeywords -> addStyle(
+                    word in declKeywords -> safeAddStyle(
                         SpanStyle(color = VsCodeColors.Declaration, fontWeight = FontWeight.SemiBold),
-                        m.range.first,
-                        m.range.last + 1
+                        m.range.first, m.range.last + 1, len
                     )
-                    word in builtins -> addStyle(
+                    word in builtins -> safeAddStyle(
                         SpanStyle(color = VsCodeColors.TypeBuiltin),
-                        m.range.first,
-                        m.range.last + 1
+                        m.range.first, m.range.last + 1, len
                     )
                 }
             }
-
-            // 4. Decorators (@app.route, etc.)
             decoratorRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.Function, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
-            }
-
-            // 5. Strings (override keywords inside strings)
-            stringRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.StringLit, fontWeight = FontWeight.Normal), m.range.first, m.range.last + 1)
-            }
-
-            // 6. Line comments (override everything after comment marker)
-            val lineCommentRegex = Regex("""${Regex.escape(lineCommentPrefix)}[^\n]*""")
-            lineCommentRegex.findAll(code).forEach { m ->
-                addStyle(
-                    SpanStyle(color = VsCodeColors.Comment, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Normal),
-                    m.range.first,
-                    m.range.last + 1
+                safeAddStyle(
+                    SpanStyle(color = VsCodeColors.Function, fontWeight = FontWeight.SemiBold),
+                    m.range.first, m.range.last + 1, len
                 )
             }
-
+            stringRegex.findAll(code).forEach { m ->
+                safeAddStyle(
+                    SpanStyle(color = VsCodeColors.StringLit, fontWeight = FontWeight.Normal),
+                    m.range.first, m.range.last + 1, len
+                )
+            }
+            val lineCommentRegex = Regex("""${Regex.escape(lineCommentPrefix)}[^\n]*""")
+            lineCommentRegex.findAll(code).forEach { m ->
+                safeAddStyle(
+                    SpanStyle(color = VsCodeColors.Comment, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Normal),
+                    m.range.first, m.range.last + 1, len
+                )
+            }
             if (allowBlockComment) {
                 Regex("""/\*[\s\S]*?\*/""").findAll(code).forEach { m ->
-                    addStyle(
+                    safeAddStyle(
                         SpanStyle(color = VsCodeColors.Comment, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Normal),
-                        m.range.first,
-                        m.range.last + 1
+                        m.range.first, m.range.last + 1, len
                     )
                 }
             }
         }
 
         private fun AnnotatedString.Builder.highlightHtml(code: String) {
+            val len = code.length
             htmlAttrRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.Attribute), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.Attribute), m.range.first, m.range.last + 1, len)
             }
             htmlTagRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.Declaration, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.Declaration, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1, len)
             }
             stringRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.StringLit), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.StringLit), m.range.first, m.range.last + 1, len)
             }
             Regex("""<!--[\s\S]*?-->""").findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.Comment, fontStyle = FontStyle.Italic), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.Comment, fontStyle = FontStyle.Italic), m.range.first, m.range.last + 1, len)
             }
         }
 
         private fun AnnotatedString.Builder.highlightJson(code: String) {
+            val len = code.length
             numberRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.NumberLit), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.NumberLit), m.range.first, m.range.last + 1, len)
             }
             Regex("""\b(?:true|false|null)\b""").findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.Declaration, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.Declaration, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1, len)
             }
             stringRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.StringLit), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.StringLit), m.range.first, m.range.last + 1, len)
             }
             jsonKeyRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.Attribute, fontWeight = FontWeight.Medium), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.Attribute, fontWeight = FontWeight.Medium), m.range.first, m.range.last + 1, len)
             }
         }
 
         private fun AnnotatedString.Builder.highlightCss(code: String) {
+            val len = code.length
             cssPropRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.Attribute), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.Attribute), m.range.first, m.range.last + 1, len)
             }
             numberRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.NumberLit), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.NumberLit), m.range.first, m.range.last + 1, len)
             }
             cssHexColorRegex.findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.StringLit, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.StringLit, fontWeight = FontWeight.SemiBold), m.range.first, m.range.last + 1, len)
             }
             Regex("""/\*[\s\S]*?\*/""").findAll(code).forEach { m ->
-                addStyle(SpanStyle(color = VsCodeColors.Comment, fontStyle = FontStyle.Italic), m.range.first, m.range.last + 1)
+                safeAddStyle(SpanStyle(color = VsCodeColors.Comment, fontStyle = FontStyle.Italic), m.range.first, m.range.last + 1, len)
             }
         }
     }

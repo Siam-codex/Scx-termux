@@ -19,11 +19,12 @@
     <string name="cd_close_dialog">Close</string>
     <string name="cd_reload_webview">Reload page</string>
     <string name="storage_dialog_title">Storage Permission Needed</string>
-    <string name="storage_dialog_message">SCX TERMUX needs permission to access your files to open and run them.</string>
-    <string name="storage_allow">Allow</string>
+    <string name="storage_dialog_message">Grant full storage access so SCX Termux can link ~/storage, cd into /sdcard or Download, and run your scripts directly.</string>
+    <string name="storage_allow">Grant Storage</string>
+    <string name="storage_pick_folder">Pick Folder</string>
     <string name="storage_deny">Deny</string>
-    <string name="storage_dont_ask">Don\'t Ask Again</string>
-    <string name="storage_denied_log">❌ Permission Denied. Cannot open file without storage permission.</string>
+    <string name="storage_dont_ask">Cancel</string>
+    <string name="storage_denied_log">❌ Permission Denied. Run termux-setup-storage to grant storage access.</string>
     <string name="overlay_dialog_title">Floating Terminal Permission</string>
     <string name="overlay_dialog_message">Allow SCX Termux to display a draggable floating >_ terminal bubble over other apps.</string>
     <string name="overlay_open_settings">Grant Permission</string>
@@ -40,4 +41,13 @@
     <string name="floating_notif_channel">SCX Termux Floating Console</string>
     <string name="floating_notif_title">SCX Termux Active</string>
     <string name="floating_notif_text">Floating terminal bubble is running. Tap to open app.</string>
+    <string name="termux_notif_channel">SCX Termux Sessions</string>
+    <string name="termux_notif_title">SCX Termux</string>
+    <string name="termux_notif_title_wakelock">SCX Termux (wake lock held)</string>
+    <string name="termux_action_exit">EXIT</string>
+    <string name="termux_action_acquire_wakelock">ACQUIRE WAKELOCK</string>
+    <string name="termux_action_release_wakelock">RELEASE WAKELOCK</string>
+    <string name="nano_save">Save</string>
+    <string name="nano_run">Run</string>
+    <string name="loading_subtitle">LINUX ENVIRONMENT · ANDROID</string>
 </resources>
